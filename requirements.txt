@@ -1,0 +1,8 @@
+APScheduler>=3.10,<4
+fastapi>=0.115,<1
+pandas>=2.3.2,<3
+pandas-ta==0.4.71b0
+psycopg2-binary>=2.9,<3
+requests>=2.32,<3
+urllib3>=2,<3
+uvicorn>=0.30,<1
