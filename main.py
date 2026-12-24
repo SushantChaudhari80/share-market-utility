@@ -1,18 +1,23 @@
 from datetime import time as clock_time
 import logging
 import math
+import threading
+
 from apscheduler.schedulers.background import BackgroundScheduler
 from db import get_conn, setup_tables
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
-import psycopg2
 import pandas_ta as ta
+import psycopg2
 from strategy import (
     INDEX_CONFIG,
     fetch_5m_candles,
+    get_live_ltp,
     get_nearest_expiry,
     get_option_chain,
     now_ist,
+    start_market_websocket,
+    subscribe_instruments,
 )
 
 logging.basicConfig(
@@ -23,389 +28,433 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI()
 setup_tables()
+start_market_websocket()
 
-# एकाच ५-मिनिटांच्या कँडलमध्ये एकाच इंडेक्सवर डुप्लिकेट एन्ट्री टाळण्यासाठी ट्रॅकर
 _last_entry_candle_ts = {}
+_last_exit_time = {}
+_option_key_map = {}  # (symbol, strike, opt_type) -> instrument_key
+_fast_tick_counter = 0
 _scan_counter = 0
+_engine_lock = threading.Lock()
 
-def evaluate_and_track():
-  global _scan_counter
+
+def _resolve_option_ltp(name, strike, opt_type, expiry):
+  """प्रथम 0.5s WebSocket LTP तपासतो, नसल्यास Option Chain REST मधून घेतो."""
+  inst_key = _option_key_map.get((name, strike, opt_type))
+  if inst_key:
+    ws_px = get_live_ltp(inst_key, max_age_sec=3.0)
+    if ws_px is not None:
+      return ws_px
+
+  chain = get_option_chain(INDEX_CONFIG[name]["key"], expiry, max_cache_sec=2.0)
+  for row in chain:
+    if int(row["strike_price"]) == strike:
+      node = (
+          row["call_options"] if opt_type == "CE" else row["put_options"]
+      )
+      k = node.get("instrument_key")
+      if k:
+        _option_key_map[(name, strike, opt_type)] = k
+        subscribe_instruments([k])
+      ltp = node.get("market_data", {}).get("ltp")
+      return float(ltp) if ltp is not None else None
+  return None
+
+
+def track_open_trades_fast():
+  """दर 0.5 सेकंदांनी ओपन ट्रेड्सचे Target, Trailing SL आणि Exit चेक करणे."""
+  global _fast_tick_counter
   now = now_ist()
   if not (clock_time(9, 15) <= now.time() <= clock_time(15, 30)):
     return
 
-  _scan_counter += 1
-  for name, cfg in INDEX_CONFIG.items():
-    try:
-      expiry = get_nearest_expiry(cfg["key"])
-      if not expiry:
-        logger.info("No expiry found for %s", name)
-        continue
+  if not _engine_lock.acquire(blocking=False):
+    return
 
-      chain = get_option_chain(cfg["key"], expiry)
-      if not chain:
-        logger.info(
-            "Fetched no option-chain contracts for %s | expiry=%s", name, expiry
+  try:
+    _fast_tick_counter += 1
+    with get_conn() as conn, conn.cursor() as cur:
+      cur.execute("SELECT * FROM trade_signals WHERE status='OPEN'")
+      open_trades = cur.fetchall()
+      if not open_trades:
+        return
+
+      for trade in open_trades:
+        name = trade["symbol"]
+        strike = int(trade["strike"])
+        opt_type = trade["opt_type"]
+        expiry = (
+            trade["expiry"].strftime("%Y-%m-%d")
+            if trade["expiry"]
+            else get_nearest_expiry(INDEX_CONFIG[name]["key"])
         )
-        continue
-      chain_map = {int(row["strike_price"]): row for row in chain}
-      logger.info(
-          "Fetched option chain for %s | expiry=%s | contracts=%d | strikes=%d-%d",
-          name,
-          expiry,
-          len(chain),
-          min(chain_map),
-          max(chain_map),
-      )
 
-      # १. आधीचे OPEN कॉल्स दर १० सेकंदांनी लाईव्ह ऑप्शन LTP नुसार ट्रॅक करा
-      with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            "SELECT * FROM trade_signals WHERE status='OPEN' AND symbol=%s",
-            (name,),
-        )
-        for trade in cur.fetchall():
-          row = chain_map.get(trade["strike"])
-          if not row:
-            continue
-          opt_node = (
-              row["call_options"]
-              if trade["opt_type"] == "CE"
-              else row["put_options"]
-          )
-          ltp = float(opt_node["market_data"]["ltp"])
-          cur_target = float(trade["target_ltp"])
-          cur_sl = float(trade["sl_ltp"])
-          entry_px = float(trade["entry_ltp"])
-          trail_cnt = int(trade.get("trail_count") or 0)
-
-          # Point 8: जर टार्गेट हिट झाले तर ट्रेड बंद न करता SL = Target आणि Target = Target + 20 करणे
-          if ltp >= cur_target:
-            new_sl = cur_target
-            new_target = round(cur_target + 20.0, 2)
-            new_trail = trail_cnt + 1
-            cur.execute(
-                """UPDATE trade_signals
-                               SET sl_ltp=%s, target_ltp=%s, trail_count=%s
-                               WHERE id=%s""",
-                (new_sl, new_target, new_trail, trade["id"]),
-            )
-            logger.info(
-                "TARGET HIT & TRAILED (#%d): %s %s %s | LTP:%.2f | Locked"
-                " SL:%.2f | New Target:%.2f",
-                new_trail,
-                name,
-                trade["strike"],
-                trade["opt_type"],
-                ltp,
-                new_sl,
-                new_target,
-            )
-            continue
-
-          # Stop-Loss (मूळ SL किंवा ट्रेल केलेला SL) किंवा 15:20 Time Exit चेक करणे
-          exit_reason, exit_px = None, None
-          if ltp <= cur_sl:
-            exit_reason = "SL HIT"
-            exit_px = ltp
-          elif now.hour == 15 and now.minute >= 20:
-            exit_reason = "TIME EXIT (15:20)"
-            exit_px = ltp
-
-          if exit_reason:
-            gross = (exit_px - entry_px) * trade["qty"]
-            net = round(gross - 55.0, 2)  # ~₹55 brokerage & taxes वजा
-            status = "SUCCESS" if net > 0 else "FAIL"
-            cur.execute(
-                """UPDATE trade_signals
-                               SET status=%s, exit_ltp=%s, net_pnl=%s, closed_at=%s
-                               WHERE id=%s""",
-                (status, exit_px, net, now, trade["id"]),
-            )
-            logger.info(
-                "%s (%s): %s %s %s at %.2f",
-                exit_reason,
-                status,
-                name,
-                trade["strike"],
-                trade["opt_type"],
-                ltp,
-            )
-            logger.info(
-                "Trade closed: %s %s %s | status=%s | exit=%.2f | Net"
-                " P&L=₹%.2f",
-                name,
-                trade["strike"],
-                trade["opt_type"],
-                status,
-                exit_px,
-                net,
-            )
-          elif _scan_counter % 3 == 0:
-            # दर ३० सेकंदांनी ओपन ट्रेडचा स्टेटस लॉगमध्ये दाखवणे
-            running_pnl = round((ltp - entry_px) * trade["qty"] - 55.0, 2)
-            logger.info(
-                "OPEN %s %s %s | Entry:%.2f | LTP:%.2f | SL:%.2f | Tgt:%.2f |"
-                " RunP&L:₹%.2f",
-                name,
-                trade["strike"],
-                trade["opt_type"],
-                entry_px,
-                ltp,
-                cur_sl,
-                cur_target,
-                running_pnl,
-            )
-
-        # एका वेळी एका इंडेक्समध्ये १ पेक्षा जास्त ओपन ट्रेड नको
-        cur.execute(
-            "SELECT COUNT(*) AS cnt FROM trade_signals WHERE status='OPEN' AND"
-            " symbol=%s",
-            (name,),
-        )
-        if cur.fetchone()["cnt"] > 0:
+        ltp = _resolve_option_ltp(name, strike, opt_type, expiry)
+        if ltp is None:
           continue
 
-      # Only look for entries from 09:35 through 14:30 IST.
-      if not (clock_time(9, 35) <= now.time() <= clock_time(14, 30)):
-        continue
+        cur_target = float(trade["target_ltp"])
+        cur_sl = float(trade["sl_ltp"])
+        entry_px = float(trade["entry_ltp"])
+        trail_cnt = int(trade.get("trail_count") or 0)
 
-      df = fetch_5m_candles(cfg["key"])
-      if df is None:
-        logger.info("Fetched no 5-minute candles for %s", name)
-        continue
-      logger.info(
-          "Fetched 5-minute candles for %s | rows=%d | latest=%s | "
-          "O:%.1f H:%.1f L:%.1f C:%.1f",
-          name,
-          len(df),
-          df.index[-1],
-          float(df.iloc[-1]["open"]),
-          float(df.iloc[-1]["high"]),
-          float(df.iloc[-1]["low"]),
-          float(df.iloc[-1]["close"]),
-      )
-      if len(df) < 25:
-        logger.info(
-            "Not enough 5-minute candles for %s | fetched=%d | required=25",
-            name,
-            len(df),
-        )
-        continue
-
-      # Technical Indicators मोजणे
-      df["EMA20"] = ta.ema(df["close"], length=20)
-      df["RSI"] = ta.rsi(df["close"], length=14)
-
-      adx_df = ta.adx(df["high"], df["low"], df["close"], length=14)
-      adx_col = [c for c in adx_df.columns if c.startswith("ADX_")][0]
-      df["ADX"] = adx_df[adx_col]
-
-      st_df = ta.supertrend(
-          df["high"], df["low"], df["close"], length=10, multiplier=3
-      )
-      st_dir_col = [c for c in st_df.columns if c.startswith("SUPERTd_")][0]
-      df["ST"] = st_df[st_dir_col]
-
-      # Point 4: पूर्ण झालेल्या मागील ५-मिनिटांच्या कँडलवर (iloc[-2]) ब्रेकआऊट कन्फर्म करणे
-      closed_candle = df.iloc[-2]
-      live_candle = df.iloc[-1]
-      closed_ts = df.index[-2]
-
-      # एकाच ५-मिनिटांच्या कँडलवर पुन्हा पुन्हा एन्ट्री टाळणे
-      if _last_entry_candle_ts.get(name) == closed_ts:
-        continue
-
-      spot_closed = float(closed_candle["close"])
-      spot_live = float(live_candle["close"])
-
-      atm = int(spot_live / cfg["step"] + 0.5) * cfg["step"]
-      atm_row = chain_map.get(atm)
-      if not atm_row:
-        continue
-
-      # आजचा 09:15 ते 09:29 Opening Range (ORB)
-      today_df = df[df.index.date == now.date()]
-      orb_df = today_df.between_time("09:15", "09:29")
-      if not orb_df.empty:
-        today_orb_high = float(orb_df["high"].max())
-        today_orb_low = float(orb_df["low"].min())
-      else:
-        logger.info("Opening range data unavailable for %s", name)
-        continue
-
-      # संपूर्ण Option Chain चा Total PCR मोजणे
-      total_ce_oi = sum(
-          float(r.get("call_options", {}).get("market_data", {}).get("oi") or 0)
-          for r in chain
-      )
-      total_pe_oi = sum(
-          float(r.get("put_options", {}).get("market_data", {}).get("oi") or 0)
-          for r in chain
-      )
-      pcr = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 1.0
-
-      ema20 = float(closed_candle["EMA20"])
-      rsi = float(closed_candle["RSI"])
-      adx = float(closed_candle["ADX"])
-      st_value = float(closed_candle["ST"])
-      if not all(math.isfinite(value) for value in (ema20, rsi, adx, st_value)):
-        logger.info("Indicators are not ready for %s; skipping signal check", name)
-        continue
-      st_dir = int(st_value)
-      ema_dist = abs(spot_closed - ema20)
-
-      opt_type, reason = None, ""
-
-      # Strong Bullish Confirmation (Confirmed Candle Close + RSI Sweet-Spot + No Overextension)
-      if (
-          spot_closed > today_orb_high
-          and spot_live >= spot_closed
-          and spot_closed > ema20
-          and ema_dist <= cfg["max_ema_dist"]
-          and st_dir == 1
-          and (55.0 <= rsi <= 68.5)
-          and adx > 21.0
-          and (pcr > 0.85 or adx > 25.0)
-      ):
-        opt_type = "CE"
-        reason = (
-            f"5m-Close Bullish | RSI:{rsi:.1f} | ADX:{adx:.1f} | PCR:{pcr:.2f}"
-        )
-
-      # Strong Bearish Confirmation
-      elif (
-          spot_closed < today_orb_low
-          and spot_live <= spot_closed
-          and spot_closed < ema20
-          and ema_dist <= cfg["max_ema_dist"]
-          and st_dir == -1
-          and (34.5 <= rsi <= 45.0)
-          and adx > 21.0
-          and (pcr < 1.20 or adx > 25.0)
-      ):
-        opt_type = "PE"
-        reason = (
-            f"5m-Close Bearish | RSI:{rsi:.1f} | ADX:{adx:.1f} | PCR:{pcr:.2f}"
-        )
-
-      if opt_type:
-        node = (
-            atm_row["call_options"]
-            if opt_type == "CE"
-            else atm_row["put_options"]
-        )
-        greeks = node.get("option_greeks") or {}
-        market_data = node.get("market_data") or {}
-        delta_value = greeks.get("delta")
-        ltp_value = market_data.get("ltp")
-        if delta_value is None or ltp_value is None:
-          logger.warning(
-              "Missing option quote/Greeks for %s %s %s; skipping entry",
-              name,
-              atm,
-              opt_type,
+        # १. Target Hit -> SL ला Target वर लॉक करा आणि Target +20 वाढवा
+        if ltp >= cur_target:
+          new_sl = cur_target
+          new_target = round(cur_target + 20.0, 2)
+          new_trail = trail_cnt + 1
+          cur.execute(
+              """UPDATE trade_signals
+                 SET sl_ltp=%s, target_ltp=%s, trail_count=%s
+                 WHERE id=%s""",
+              (new_sl, new_target, new_trail, trade["id"]),
           )
-          continue
-
-        delta = abs(float(delta_value))
-        entry_ltp = float(ltp_value)
-
-        logger.info(
-            "Fetched entry quote for %s %s %s | LTP=%.2f | Delta=%.3f",
-            name,
-            expiry,
-            opt_type,
-            entry_ltp,
-            delta,
-        )
-        if (
-            not math.isfinite(delta)
-            or not math.isfinite(entry_ltp)
-            or delta < 0.45
-            or delta > 1.0
-            or entry_ltp < 50
-        ):
           logger.info(
-              "Entry candidate rejected for %s %s %s | LTP=%.2f | Delta=%.3f",
+              "TARGET HIT & TRAILED (#%d): %s %s %s | LTP:%.2f | Locked"
+              " SL:%.2f | New Target:%.2f",
+              new_trail,
               name,
-              expiry,
+              strike,
               opt_type,
-              entry_ltp,
-              delta,
+              ltp,
+              new_sl,
+              new_target,
           )
           continue
 
-        target_ltp = round(entry_ltp + cfg["tgt"], 2)
-        sl_ltp = round(entry_ltp - cfg["sl"], 2)
+        # २. Stop-Loss किंवा 15:20 Time Exit
+        exit_reason, exit_px = None, None
+        if ltp <= cur_sl:
+          exit_reason = "SL HIT"
+          exit_px = ltp
+        elif now.hour == 15 and now.minute >= 20:
+          exit_reason = "TIME EXIT (15:20)"
+          exit_px = ltp
+
+        if exit_reason:
+          gross = (exit_px - entry_px) * trade["qty"]
+          net = round(gross - 55.0, 2)
+          status = "SUCCESS" if net > 0 else "FAIL"
+          cur.execute(
+              """UPDATE trade_signals
+                 SET status=%s, exit_ltp=%s, net_pnl=%s, closed_at=%s
+                 WHERE id=%s""",
+              (status, exit_px, net, now, trade["id"]),
+          )
+          _last_exit_time[name] = now  # Cooldown सुरू
+          logger.info(
+              "%s (%s): %s %s %s | exit=%.2f | Net P&L=₹%.2f",
+              exit_reason,
+              status,
+              name,
+              strike,
+              opt_type,
+              exit_px,
+              net,
+          )
+        elif _fast_tick_counter % 60 == 0:
+          # दर ३० सेकंदांनी (60 * 0.5s) ओपन ट्रेड लॉग दाखवणे
+          running_pnl = round((ltp - entry_px) * trade["qty"] - 55.0, 2)
+          logger.info(
+              "OPEN %s %s %s | Entry:%.2f | LTP:%.2f | SL:%.2f | Tgt:%.2f |"
+              " RunP&L:₹%.2f",
+              name,
+              strike,
+              opt_type,
+              entry_px,
+              ltp,
+              cur_sl,
+              cur_target,
+              running_pnl,
+          )
+  except Exception:
+    logger.exception("Error in 0.5s fast tracker")
+  finally:
+    _engine_lock.release()
+
+
+def scan_for_new_signals():
+  """दर 5 सेकंदांनी नवीन 5m कँडल सेटअप आणि एन्ट्री नियम तपासणे."""
+  global _scan_counter
+  now = now_ist()
+  if not (clock_time(9, 35) <= now.time() <= clock_time(14, 30)):
+    return
+
+  if not _engine_lock.acquire(blocking=False):
+    return
+
+  try:
+    _scan_counter += 1
+    for name, cfg in INDEX_CONFIG.items():
+      try:
+        # Guard 1: Cooldown (मागील ट्रेड बंद झाल्यापासून किमान १५ मिनिटे थांबा)
+        last_exit = _last_exit_time.get(name)
+        if last_exit and (now - last_exit).total_seconds() < 900:
+          continue
 
         with get_conn() as conn, conn.cursor() as cur:
+          # Guard 2: एका वेळी एका इंडेक्समध्ये १ पेक्षा जास्त ओपन ट्रेड नको
           cur.execute(
-              """INSERT INTO trade_signals
-                         (created_at, symbol, strike, opt_type, expiry, entry_ltp, target_ltp, sl_ltp, qty, trail_count, reason)
-                         VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s)""",
-              (
-                  now,
-                  name,
-                  atm,
-                  opt_type,
-                  expiry,
-                  entry_ltp,
-                  target_ltp,
-                  sl_ltp,
-                  cfg["qty"],
-                  reason,
-              ),
+              "SELECT COUNT(*) AS cnt FROM trade_signals WHERE status='OPEN'"
+              " AND symbol=%s",
+              (name,),
           )
-        _last_entry_candle_ts[name] = closed_ts
-        logger.info(
-            "ENTRY FOUND: %s (%s) %s %s | Entry=%.2f | Target=%.2f | SL=%.2f"
-            " | Qty=%s | Spot=%.1f | ORB=%.1f-%.1f | EMA20=%.1f | "
-            "ST=%d | RSI=%.1f | ADX=%.1f | PCR=%.2f | %s",
-            name,
-            expiry,
-            atm,
-            opt_type,
-            entry_ltp,
-            target_ltp,
-            sl_ltp,
-            cfg["qty"],
-            spot_closed,
-            today_orb_low,
-            today_orb_high,
-            ema20,
-            st_dir,
-            rsi,
-            adx,
-            pcr,
-            reason,
+          if cur.fetchone()["cnt"] > 0:
+            continue
+
+          # Guard 3: एका इंडेक्समध्ये दिवसभरात Max 2 Trades आणि Daily Loss Limit -₹600
+          cur.execute(
+              """SELECT COUNT(*) AS cnt, COALESCE(SUM(net_pnl), 0) AS pnl
+                 FROM trade_signals
+                 WHERE DATE(created_at)=%s AND symbol=%s""",
+              (now.date(), name),
+          )
+          stats = cur.fetchone()
+          if stats["cnt"] >= 2 or float(stats["pnl"]) <= -600.0:
+            continue
+
+        expiry = get_nearest_expiry(cfg["key"])
+        if not expiry:
+          continue
+
+        chain = get_option_chain(cfg["key"], expiry, max_cache_sec=4.0)
+        if not chain:
+          continue
+        chain_map = {int(row["strike_price"]): row for row in chain}
+
+        df = fetch_5m_candles(cfg["key"])
+        if df is None or len(df) < 25:
+          continue
+
+        df["EMA20"] = ta.ema(df["close"], length=20)
+        df["RSI"] = ta.rsi(df["close"], length=14)
+
+        adx_df = ta.adx(df["high"], df["low"], df["close"], length=14)
+        adx_col = [c for c in adx_df.columns if c.startswith("ADX_")][0]
+        df["ADX"] = adx_df[adx_col]
+
+        st_df = ta.supertrend(
+            df["high"], df["low"], df["close"], length=10, multiplier=3
         )
-      elif _scan_counter % 6 == 0:
-        # टर्मिनल खूप भरू नये म्हणून दर ६० सेकंदांनी स्कॅन रीडिंग लॉग करणे
-        logger.info(
-            "No entry for %s | Spot:%.1f (5mClose:%.1f, ORB:%.1f-%.1f) | "
-            "EMA20:%.1f | ST:%d | RSI:%.1f | ADX:%.1f | PCR:%.2f",
-            name,
-            spot_live,
-            spot_closed,
-            today_orb_low,
-            today_orb_high,
-            ema20,
-            st_dir,
-            rsi,
-            adx,
-            pcr,
+        st_dir_col = [c for c in st_df.columns if c.startswith("SUPERTd_")][0]
+        df["ST"] = st_df[st_dir_col]
+
+        closed_candle = df.iloc[-2]
+        live_candle = df.iloc[-1]
+        closed_ts = df.index[-2]
+
+        if _last_entry_candle_ts.get(name) == closed_ts:
+          continue
+
+        spot_closed = float(closed_candle["close"])
+        spot_live = (
+            get_live_ltp(cfg["key"], max_age_sec=3.0)
+            or float(live_candle["close"])
         )
-    except Exception:
-      logger.exception("Error evaluating %s", name)
+
+        atm = int(spot_live / cfg["step"] + 0.5) * cfg["step"]
+        atm_row = chain_map.get(atm)
+        if not atm_row:
+          continue
+
+        # ATM आणि शेजारील strikes WebSocket ला प्री-सबस्क्राईब करणे (0.5s डेटासाठी)
+        keys_to_sub = []
+        for s in (atm - cfg["step"], atm, atm + cfg["step"]):
+          r = chain_map.get(s)
+          if r:
+            ce_k = r.get("call_options", {}).get("instrument_key")
+            pe_k = r.get("put_options", {}).get("instrument_key")
+            if ce_k:
+              _option_key_map[(name, s, "CE")] = ce_k
+              keys_to_sub.append(ce_k)
+            if pe_k:
+              _option_key_map[(name, s, "PE")] = pe_k
+              keys_to_sub.append(pe_k)
+        subscribe_instruments(keys_to_sub)
+
+        today_df = df[df.index.date == now.date()]
+        orb_df = today_df.between_time("09:15", "09:29")
+        if orb_df.empty:
+          continue
+        today_orb_high = float(orb_df["high"].max())
+        today_orb_low = float(orb_df["low"].min())
+
+        total_ce_oi = sum(
+            float(
+                r.get("call_options", {}).get("market_data", {}).get("oi") or 0
+            )
+            for r in chain
+        )
+        total_pe_oi = sum(
+            float(
+                r.get("put_options", {}).get("market_data", {}).get("oi") or 0
+            )
+            for r in chain
+        )
+        pcr = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 1.0
+
+        ema20 = float(closed_candle["EMA20"])
+        rsi = float(closed_candle["RSI"])
+        adx = float(closed_candle["ADX"])
+        st_value = float(closed_candle["ST"])
+        if not all(
+            math.isfinite(v) for v in (ema20, rsi, adx, st_value)
+        ):
+          continue
+        st_dir = int(st_value)
+        ema_dist = abs(spot_closed - ema20)
+
+        opt_type, reason = None, ""
+
+        # V3 Bullish Confirmation (Balanced PCR: 0.85 to 1.35)
+        if (
+            spot_closed > today_orb_high
+            and spot_live >= spot_closed
+            and spot_closed > ema20
+            and ema_dist <= cfg["max_ema_dist"]
+            and st_dir == 1
+            and (55.0 <= rsi <= 68.0)
+            and adx > 22.0
+            and (0.85 <= pcr <= 1.35)
+        ):
+          opt_type = "CE"
+          reason = (
+              f"V3-Bullish | RSI:{rsi:.1f} | ADX:{adx:.1f} | PCR:{pcr:.2f}"
+          )
+
+        # V3 Bearish Confirmation (Balanced PCR: 0.75 to 1.15 - avoids oversold traps)
+        elif (
+            spot_closed < today_orb_low
+            and spot_live <= spot_closed
+            and spot_closed < ema20
+            and ema_dist <= cfg["max_ema_dist"]
+            and st_dir == -1
+            and (35.0 <= rsi <= 45.0)
+            and adx > 22.0
+            and (0.75 <= pcr <= 1.15)
+        ):
+          opt_type = "PE"
+          reason = (
+              f"V3-Bearish | RSI:{rsi:.1f} | ADX:{adx:.1f} | PCR:{pcr:.2f}"
+          )
+
+        if opt_type:
+          node = (
+              atm_row["call_options"]
+              if opt_type == "CE"
+              else atm_row["put_options"]
+          )
+          greeks = node.get("option_greeks") or {}
+          market_data = node.get("market_data") or {}
+          inst_key = node.get("instrument_key")
+          delta_value = greeks.get("delta")
+
+          # WebSocket चा ताजा LTP असल्यास तो घ्या, नाहीतर REST LTP घ्या
+          ws_ltp = get_live_ltp(inst_key, max_age_sec=3.0) if inst_key else None
+          ltp_value = ws_ltp if ws_ltp is not None else market_data.get("ltp")
+
+          if delta_value is None or ltp_value is None:
+            continue
+
+          delta = abs(float(delta_value))
+          entry_ltp = float(ltp_value)
+
+          if (
+              not math.isfinite(delta)
+              or not math.isfinite(entry_ltp)
+              or delta < 0.45
+              or delta > 1.0
+              or entry_ltp < 50
+          ):
+            continue
+
+          # Dynamic Lot Size (Option Chain मधून, नसल्यास default_qty)
+          lot_qty = int(
+              atm_row.get("lot_size")
+              or node.get("lot_size")
+              or cfg["default_qty"]
+          )
+          target_ltp = round(entry_ltp + cfg["tgt"], 2)
+          sl_ltp = round(entry_ltp - cfg["sl"], 2)
+
+          with get_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO trade_signals
+                   (created_at, symbol, strike, opt_type, expiry, entry_ltp,
+                    target_ltp, sl_ltp, qty, trail_count, reason)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s)""",
+                (
+                    now,
+                    name,
+                    atm,
+                    opt_type,
+                    expiry,
+                    entry_ltp,
+                    target_ltp,
+                    sl_ltp,
+                    lot_qty,
+                    reason,
+                ),
+            )
+          _last_entry_candle_ts[name] = closed_ts
+          if inst_key:
+            _option_key_map[(name, atm, opt_type)] = inst_key
+            subscribe_instruments([inst_key])
+
+          logger.info(
+              "ENTRY FOUND: %s (%s) %s %s | Entry=%.2f | Target=%.2f | SL=%.2f"
+              " | Qty=%s | %s",
+              name,
+              expiry,
+              atm,
+              opt_type,
+              entry_ltp,
+              target_ltp,
+              sl_ltp,
+              lot_qty,
+              reason,
+          )
+        elif _scan_counter % 12 == 0:
+          logger.info(
+              "No entry for %s | Spot:%.1f (5mClose:%.1f, ORB:%.1f-%.1f) |"
+              " EMA20:%.1f | ST:%d | RSI:%.1f | ADX:%.1f | PCR:%.2f",
+              name,
+              spot_live,
+              spot_closed,
+              today_orb_low,
+              today_orb_high,
+              ema20,
+              st_dir,
+              rsi,
+              adx,
+              pcr,
+          )
+      except Exception:
+        logger.exception("Error evaluating %s", name)
+  finally:
+    _engine_lock.release()
+
 
 scheduler = BackgroundScheduler()
-# Point 7: दर १० सेकंदांनी डेटा आणि कॉल्स चेक करणे
+# 1. दर 0.5 सेकंदांनी WebSocket LTP वरून Target / SL ट्रॅक करणे
 scheduler.add_job(
-    evaluate_and_track, "interval", seconds=10, max_instances=1, coalesce=True
+    track_open_trades_fast,
+    "interval",
+    seconds=0.5,
+    max_instances=1,
+    coalesce=True,
+)
+# 2. दर 5 सेकंदांनी नवीन सिग्नल स्कॅन करणे
+scheduler.add_job(
+    scan_for_new_signals,
+    "interval",
+    seconds=5,
+    max_instances=1,
+    coalesce=True,
 )
 scheduler.start()
-logger.info("Final V2 Strategy Engine started (10-second live interval, IST)")
+logger.info("Final V3 WebSocket Strategy Engine started (0.5s Tick Tracker)")
+
 
 @app.get("/health")
 def health_check():
@@ -421,8 +470,9 @@ def health_check():
   checks = {
       "scheduler": scheduler.running,
       "database": database_healthy,
+      "nifty_ws_live": get_live_ltp(INDEX_CONFIG["NIFTY"]["key"]) is not None,
   }
-  healthy = all(checks.values())
+  healthy = checks["scheduler"] and checks["database"]
   return JSONResponse(
       status_code=200 if healthy else 503,
       content={
@@ -430,6 +480,7 @@ def health_check():
           "checks": checks,
       },
   )
+
 
 @app.get("/", response_class=HTMLResponse)
 def report_ui():
@@ -477,8 +528,8 @@ def report_ui():
         </tr>"""
 
   return f"""
-    <html><head><title>Final V2 Paper Trade Report</title>
-    <meta http-equiv="refresh" content="10">
+    <html><head><title>Final V3 Paper Trade Report</title>
+    <meta http-equiv="refresh" content="5">
     <style>
         body {{ font-family: sans-serif; margin: 24px; background: #f0f2f5; }}
         .grid {{ display: flex; gap: 16px; margin-bottom: 20px; }}
@@ -487,7 +538,7 @@ def report_ui():
         th, td {{ padding: 10px; border: 1px solid #ddd; text-align: center; }}
         th {{ background: #1e293b; color: #fff; }}
     </style></head><body>
-    <h2>📊 Intraday Paper Trading Report — Final V2 (IST • 10s Live)</h2>
+    <h2>⚡ Intraday Paper Trading Report — Final V3 (WebSocket + 0.5s Tracker)</h2>
     <div class="grid">
         <div class="box"><div>Total Calls</div><h2>{len(rows)}</h2></div>
         <div class="box" style="color:#155724;"><div>Success (Green)</div><h2>{ok}</h2></div>
@@ -496,6 +547,6 @@ def report_ui():
         <div class="box"><div>Net P&L</div><h2>₹{pnl:.2f}</h2></div>
     </div>
     <table>
-        <tr><th>Time (IST)</th><th>Contract & Expiry</th><th>Entry</th><th>Target</th><th>SL</th><th>Exit</th><th>Status</th><th>Net P&L</th><th>V2 Analysis Logic</th></tr>
+        <tr><th>Time (IST)</th><th>Contract & Expiry</th><th>Entry</th><th>Target</th><th>SL</th><th>Exit</th><th>Status</th><th>Net P&L</th><th>V3 Analysis Logic</th></tr>
         {tr_html}
     </table></body></html>"""

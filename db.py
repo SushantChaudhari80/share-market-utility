@@ -1,5 +1,4 @@
 import os
-
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
@@ -7,8 +6,10 @@ DB_URL = os.getenv("DB_URL")
 if not DB_URL:
   raise RuntimeError("DB_URL environment variable is required")
 
+
 def get_conn():
   return psycopg2.connect(DB_URL, cursor_factory=RealDictCursor)
+
 
 def setup_tables():
   with get_conn() as conn, conn.cursor() as cur:
@@ -32,7 +33,6 @@ def setup_tables():
                 reason TEXT
             );
         """)
-    # जुन्या टेबलमध्ये trail_count कॉलम नसल्यास सुरक्षितपणे जोडणे
     cur.execute("""
             ALTER TABLE trade_signals
             ADD COLUMN IF NOT EXISTS trail_count INT DEFAULT 0;
