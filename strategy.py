@@ -21,7 +21,7 @@ if not TOKEN:
   raise RuntimeError("UPSTOX_ACCESS_TOKEN environment variable is required")
 
 HEADERS = {"Accept": "application/json", "Authorization": f"Bearer {TOKEN}"}
-API_BASE_URL = "https://upstox.com"
+API_BASE_URL = "https://api.upstox.com/v2"
 
 _retry = Retry(
     total=3,
