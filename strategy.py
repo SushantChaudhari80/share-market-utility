@@ -36,7 +36,6 @@ _retry = Retry(
 _http = requests.Session()
 _http.mount("https://", HTTPAdapter(max_retries=_retry))
 
-# V3 Config: BankNifty SL 25 / Tgt 35 + Dynamic Lot Size fallback
 INDEX_CONFIG = {
     "NIFTY": {
         "key": "NSE_INDEX|Nifty 50",
@@ -60,7 +59,6 @@ _hist_cache = {}
 _expiry_cache = {}
 _chain_cache = {}
 
-# Real-time WebSocket Tick Store (Thread-safe)
 _live_ltp = {}
 _live_ts = {}
 _subscribed_keys = set()
@@ -95,7 +93,9 @@ def subscribe_instruments(keys):
   if _streamer and _ws_connected:
     try:
       _streamer.subscribe(new_keys, "ltpc")
-      logger.info("WebSocket subscribed to %d new keys: %s", len(new_keys), new_keys)
+      logger.info(
+          "WebSocket subscribed to %d new keys: %s", len(new_keys), new_keys
+      )
     except Exception:
       logger.exception("Failed dynamic WebSocket subscription")
 
@@ -226,7 +226,6 @@ def get_nearest_expiry(inst_key):
 
 
 def get_option_chain(inst_key, expiry, max_cache_sec=3.0):
-  """Option Chain (OI, Greeks, Instrument Keys) कॅशसह आणणे."""
   cache_key = (inst_key, expiry)
   cached = _chain_cache.get(cache_key)
   if cached and (time.time() - cached["ts"] < max_cache_sec):
@@ -279,7 +278,6 @@ def fetch_5m_candles(inst_key):
       .set_index("ts")
   )
 
-  # लाइव WebSocket Spot LTP असल्यास चालू मिनिटाची कँडल रिअल-टाइम अपडेट करणे
   ws_spot = get_live_ltp(inst_key, max_age_sec=5.0)
   if ws_spot and not df.empty:
     last_idx = df.index[-1]
@@ -301,3 +299,40 @@ def fetch_5m_candles(inst_key):
       .dropna()
   )
   return df_5m
+
+
+def fetch_option_5m_volume(opt_inst_key):
+  """ATM Option contract cha 5m breakout volume ani magchya 5 candles cha avg volume kadhne."""
+  if not opt_inst_key:
+    return None, None
+  try:
+    encoded = quote(opt_inst_key, safe="")
+    intra_url = f"{API_BASE_URL}/historical-candle/intraday/{encoded}/1minute"
+    r_intra = _get_upstox_json(intra_url)
+    candles = r_intra.get("data", {}).get("candles", [])
+    if not candles:
+      return None, None
+
+    df = pd.DataFrame(
+        candles, columns=["ts", "open", "high", "low", "close", "vol", "oi"]
+    )
+    df["ts"] = pd.to_datetime(df["ts"])
+    if df["ts"].dt.tz is not None:
+      df["ts"] = df["ts"].dt.tz_convert(IST).dt.tz_localize(None)
+
+    df = (
+        df.sort_values("ts")
+        .drop_duplicates(subset=["ts"], keep="last")
+        .set_index("ts")
+    )
+    df_5m = df.resample("5min").agg({"vol": "sum"}).dropna()
+
+    if len(df_5m) < 7:
+      return None, None
+
+    closed_vol = float(df_5m["vol"].iloc[-2])
+    avg_prev_5_vol = float(df_5m["vol"].iloc[-7:-2].mean())
+    return closed_vol, avg_prev_5_vol
+  except Exception:
+    logger.warning("Option volume fetch skipped for %s", opt_inst_key)
+    return None, None

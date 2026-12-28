@@ -12,6 +12,7 @@ import psycopg2
 from strategy import (
     INDEX_CONFIG,
     fetch_5m_candles,
+    fetch_option_5m_volume,
     get_live_ltp,
     get_nearest_expiry,
     get_option_chain,
@@ -24,6 +25,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+logging.getLogger("apscheduler").setLevel(logging.ERROR)
 logger = logging.getLogger(__name__)
 
 app = FastAPI()
@@ -32,9 +34,10 @@ start_market_websocket()
 
 _last_entry_candle_ts = {}
 _last_exit_time = {}
-_option_key_map = {}  # (symbol, strike, opt_type) -> instrument_key
+_option_key_map = {}
 _fast_tick_counter = 0
 _scan_counter = 0
+_has_open_trades = True
 _engine_lock = threading.Lock()
 
 
@@ -63,7 +66,10 @@ def _resolve_option_ltp(name, strike, opt_type, expiry):
 
 def track_open_trades_fast():
   """दर 0.5 सेकंदांनी ओपन ट्रेड्सचे Target, Trailing SL आणि Exit चेक करणे."""
-  global _fast_tick_counter
+  global _fast_tick_counter, _has_open_trades
+  if not _has_open_trades:
+    return
+
   now = now_ist()
   if not (clock_time(9, 15) <= now.time() <= clock_time(15, 30)):
     return
@@ -77,6 +83,7 @@ def track_open_trades_fast():
       cur.execute("SELECT * FROM trade_signals WHERE status='OPEN'")
       open_trades = cur.fetchall()
       if not open_trades:
+        _has_open_trades = False
         return
 
       for trade in open_trades:
@@ -141,7 +148,7 @@ def track_open_trades_fast():
                  WHERE id=%s""",
               (status, exit_px, net, now, trade["id"]),
           )
-          _last_exit_time[name] = now  # Cooldown सुरू
+          _last_exit_time[name] = now
           logger.info(
               "%s (%s): %s %s %s | exit=%.2f | Net P&L=₹%.2f",
               exit_reason,
@@ -153,7 +160,6 @@ def track_open_trades_fast():
               net,
           )
         elif _fast_tick_counter % 60 == 0:
-          # दर ३० सेकंदांनी (60 * 0.5s) ओपन ट्रेड लॉग दाखवणे
           running_pnl = round((ltp - entry_px) * trade["qty"] - 55.0, 2)
           logger.info(
               "OPEN %s %s %s | Entry:%.2f | LTP:%.2f | SL:%.2f | Tgt:%.2f |"
@@ -175,7 +181,7 @@ def track_open_trades_fast():
 
 def scan_for_new_signals():
   """दर 5 सेकंदांनी नवीन 5m कँडल सेटअप आणि एन्ट्री नियम तपासणे."""
-  global _scan_counter
+  global _scan_counter, _has_open_trades
   now = now_ist()
   if not (clock_time(9, 35) <= now.time() <= clock_time(14, 30)):
     return
@@ -187,7 +193,7 @@ def scan_for_new_signals():
     _scan_counter += 1
     for name, cfg in INDEX_CONFIG.items():
       try:
-        # Guard 1: Cooldown (मागील ट्रेड बंद झाल्यापासून किमान १५ मिनिटे थांबा)
+        # Guard 1: 15-Minute Cooldown
         last_exit = _last_exit_time.get(name)
         if last_exit and (now - last_exit).total_seconds() < 900:
           continue
@@ -200,9 +206,10 @@ def scan_for_new_signals():
               (name,),
           )
           if cur.fetchone()["cnt"] > 0:
+            _has_open_trades = True
             continue
 
-          # Guard 3: एका इंडेक्समध्ये दिवसभरात Max 2 Trades आणि Daily Loss Limit -₹600
+          # Guard 3: दिवसभरात Max 2 Trades आणि Daily Loss Limit -₹600
           cur.execute(
               """SELECT COUNT(*) AS cnt, COALESCE(SUM(net_pnl), 0) AS pnl
                  FROM trade_signals
@@ -257,7 +264,6 @@ def scan_for_new_signals():
         if not atm_row:
           continue
 
-        # ATM आणि शेजारील strikes WebSocket ला प्री-सबस्क्राईब करणे (0.5s डेटासाठी)
         keys_to_sub = []
         for s in (atm - cfg["step"], atm, atm + cfg["step"]):
           r = chain_map.get(s)
@@ -306,7 +312,7 @@ def scan_for_new_signals():
 
         opt_type, reason = None, ""
 
-        # V3 Bullish Confirmation (Balanced PCR: 0.85 to 1.35)
+        # V3 Bullish Confirmation
         if (
             spot_closed > today_orb_high
             and spot_live >= spot_closed
@@ -322,7 +328,7 @@ def scan_for_new_signals():
               f"V3-Bullish | RSI:{rsi:.1f} | ADX:{adx:.1f} | PCR:{pcr:.2f}"
           )
 
-        # V3 Bearish Confirmation (Balanced PCR: 0.75 to 1.15 - avoids oversold traps)
+        # V3 Bearish Confirmation
         elif (
             spot_closed < today_orb_low
             and spot_live <= spot_closed
@@ -349,7 +355,6 @@ def scan_for_new_signals():
           inst_key = node.get("instrument_key")
           delta_value = greeks.get("delta")
 
-          # WebSocket चा ताजा LTP असल्यास तो घ्या, नाहीतर REST LTP घ्या
           ws_ltp = get_live_ltp(inst_key, max_age_sec=3.0) if inst_key else None
           ltp_value = ws_ltp if ws_ltp is not None else market_data.get("ltp")
 
@@ -368,7 +373,25 @@ def scan_for_new_signals():
           ):
             continue
 
-          # Dynamic Lot Size (Option Chain मधून, नसल्यास default_qty)
+          # Volume Spike Filter (>= 1.30x of last 5 candles avg)
+          closed_vol, avg_vol = fetch_option_5m_volume(inst_key)
+          if (
+              closed_vol is not None
+              and avg_vol is not None
+              and avg_vol > 0
+          ):
+            vol_ratio = round(closed_vol / avg_vol, 2)
+            if vol_ratio < 1.30:
+              logger.info(
+                  "SKIPPED %s %s %s: Low Volume Spike (Ratio=%.2fx < 1.30x)",
+                  name,
+                  atm,
+                  opt_type,
+                  vol_ratio,
+              )
+              continue
+            reason += f" | Vol:{vol_ratio}x"
+
           lot_qty = int(
               atm_row.get("lot_size")
               or node.get("lot_size")
@@ -396,6 +419,7 @@ def scan_for_new_signals():
                     reason,
                 ),
             )
+          _has_open_trades = True
           _last_entry_candle_ts[name] = closed_ts
           if inst_key:
             _option_key_map[(name, atm, opt_type)] = inst_key
@@ -436,7 +460,6 @@ def scan_for_new_signals():
 
 
 scheduler = BackgroundScheduler()
-# 1. दर 0.5 सेकंदांनी WebSocket LTP वरून Target / SL ट्रॅक करणे
 scheduler.add_job(
     track_open_trades_fast,
     "interval",
@@ -444,7 +467,6 @@ scheduler.add_job(
     max_instances=1,
     coalesce=True,
 )
-# 2. दर 5 सेकंदांनी नवीन सिग्नल स्कॅन करणे
 scheduler.add_job(
     scan_for_new_signals,
     "interval",

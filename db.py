@@ -1,14 +1,35 @@
 import os
 import psycopg2
 from psycopg2.extras import RealDictCursor
+from psycopg2.pool import ThreadedConnectionPool
 
 DB_URL = os.getenv("DB_URL")
 if not DB_URL:
   raise RuntimeError("DB_URL environment variable is required")
 
+_pool = ThreadedConnectionPool(
+    minconn=1, maxconn=5, dsn=DB_URL, cursor_factory=RealDictCursor
+)
+
+
+class _PooledConn:
+
+  def __init__(self):
+    self._conn = _pool.getconn()
+
+  def __enter__(self):
+    return self._conn
+
+  def __exit__(self, exc_type, exc_val, exc_tb):
+    if exc_type:
+      self._conn.rollback()
+    else:
+      self._conn.commit()
+    _pool.putconn(self._conn)
+
 
 def get_conn():
-  return psycopg2.connect(DB_URL, cursor_factory=RealDictCursor)
+  return _PooledConn()
 
 
 def setup_tables():
