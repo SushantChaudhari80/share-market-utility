@@ -36,25 +36,27 @@ _retry = Retry(
 _http = requests.Session()
 _http.mount("https://", HTTPAdapter(max_retries=_retry))
 
-# V4 Final Config: Wider SL/Target + 50% Breakeven Lock
+# V6 Config: Dynamic % Target/SL (Expiry & Non-Expiry Safe)
 INDEX_CONFIG = {
     "NIFTY": {
         "key": "NSE_INDEX|Nifty 50",
         "step": 50,
         "default_qty": 75,
-        "tgt": 20.0,
-        "sl": 14.0,
-        "be_trigger": 10.0,
-        "max_ema_dist": 75.0,
+        "tgt_pct": 0.24,
+        "sl_pct": 0.15,
+        "min_sl": 10.0,
+        "max_sl": 22.0,
+        "max_ema_dist": 90.0,
     },
     "BANKNIFTY": {
         "key": "NSE_INDEX|Nifty Bank",
         "step": 100,
         "default_qty": 30,
-        "tgt": 55.0,
-        "sl": 40.0,
-        "be_trigger": 27.5,
-        "max_ema_dist": 210.0,
+        "tgt_pct": 0.26,
+        "sl_pct": 0.17,
+        "min_sl": 18.0,
+        "max_sl": 38.0,
+        "max_ema_dist": 250.0,
     },
 }
 
@@ -70,22 +72,17 @@ _ws_lock = threading.Lock()
 _streamer = None
 _ws_connected = False
 
-
 def now_ist():
   return datetime.now(IST).replace(tzinfo=None)
 
-
 def get_live_ltp(instrument_key, max_age_sec=5.0):
-  """WebSocket मधून आलेला ताजा LTP देतो; जुना असल्यास None देतो."""
   with _ws_lock:
     ts = _live_ts.get(instrument_key)
     if ts and (time.time() - ts) <= max_age_sec:
       return _live_ltp.get(instrument_key)
   return None
 
-
 def subscribe_instruments(keys):
-  """नवीन Option Strikes किंवा Spot Keys WebSocket ला जोडणे."""
   if not keys:
     return
   with _ws_lock:
@@ -103,9 +100,7 @@ def subscribe_instruments(keys):
     except Exception:
       logger.exception("Failed dynamic WebSocket subscription")
 
-
 def start_market_websocket():
-  """Upstox MarketDataStreamerV3 बॅकग्राउंडमध्ये सुरू करणे."""
   global _streamer, _ws_connected
 
   initial_keys = [cfg["key"] for cfg in INDEX_CONFIG.values()]
@@ -180,7 +175,6 @@ def start_market_websocket():
   t = threading.Thread(target=_run_ws, daemon=True, name="UpstoxWS-V3")
   t.start()
 
-
 def _get_upstox_json(url, *, params=None):
   global _upstox_connected
   try:
@@ -211,39 +205,27 @@ def _get_upstox_json(url, *, params=None):
   _upstox_connected = True
   return payload
 
-
 def get_nearest_expiry(inst_key):
   today_str = now_ist().strftime("%Y-%m-%d")
   cached = _expiry_cache.get(inst_key)
   if cached and cached["date"] == today_str:
-    try:
-      if datetime.strptime(cached["expiry"], "%Y-%m-%d").date() >= now_ist().date():
-        return cached["expiry"]
-    except (TypeError, ValueError):
-      pass
+    return cached["expiry"]
 
   r = _get_upstox_json(
       f"{API_BASE_URL}/option/contract",
       params={"instrument_key": inst_key},
   )
-  today = now_ist().date()
-  expiries = []
-  for item in r.get("data", []):
-    expiry_value = item.get("expiry")
-    if not expiry_value:
-      continue
-    try:
-      expiry_date = datetime.strptime(expiry_value[:10], "%Y-%m-%d").date()
-    except (TypeError, ValueError):
-      continue
-    if expiry_date >= today:
-      expiries.append(expiry_date.strftime("%Y-%m-%d"))
-  expiries = sorted(set(expiries))
+  expiries = sorted(
+      {
+          item["expiry"][:10]
+          for item in r.get("data", [])
+          if item.get("expiry") and item["expiry"][:10] >= today_str
+      }
+  )
   nearest = expiries[0] if expiries else None
   if nearest:
     _expiry_cache[inst_key] = {"date": today_str, "expiry": nearest}
   return nearest
-
 
 def get_option_chain(inst_key, expiry, max_cache_sec=3.0):
   cache_key = (inst_key, expiry)
@@ -258,7 +240,6 @@ def get_option_chain(inst_key, expiry, max_cache_sec=3.0):
   data = r.get("data", [])
   _chain_cache[cache_key] = {"ts": time.time(), "data": data}
   return data
-
 
 def fetch_5m_candles(inst_key):
   encoded = quote(inst_key, safe="")
@@ -277,9 +258,8 @@ def fetch_5m_candles(inst_key):
     hist_candles = r_hist.get("data", {}).get("candles", [])
     _hist_cache[inst_key] = {"ts": time.time(), "candles": hist_candles}
 
-  # Intraday REST cache 5s (live WebSocket LTP दर 1s ला शेवटची कँडल अपडेट करतो)
   intra_entry = _intra_cache.get(inst_key)
-  if intra_entry and (time.time() - intra_entry["ts"] < 5.0):
+  if intra_entry and (time.time() - intra_entry["ts"] < 4.0):
     intra_candles = intra_entry["candles"]
   else:
     intra_url = f"{API_BASE_URL}/historical-candle/intraday/{encoded}/1minute"
@@ -304,7 +284,6 @@ def fetch_5m_candles(inst_key):
       .set_index("ts")
   )
 
-  # रिअल-टाइम WebSocket Spot LTP ने चालू कँडल तात्काळ अपडेट करणे
   ws_spot = get_live_ltp(inst_key, max_age_sec=3.0)
   if ws_spot and not df.empty:
     last_idx = df.index[-1]
@@ -327,9 +306,7 @@ def fetch_5m_candles(inst_key):
   )
   return df_5m
 
-
 def fetch_option_5m_volume(opt_inst_key):
-  """ATM Option contract cha 5m breakout volume ani magchya 5 candles cha avg volume kadhne."""
   if not opt_inst_key:
     return None, None
   try:

@@ -35,16 +35,13 @@ start_market_websocket()
 _last_entry_candle_ts = {}
 _skipped_candle_ts = {}
 _last_exit_time = {}
-_breakout_hold_since = {}  # (symbol, opt_type) -> datetime (15s sustained check)
 _option_key_map = {}
 _fast_tick_counter = 0
 _scan_counter = 0
 _has_open_trades = True
 _engine_lock = threading.Lock()
 
-
 def _resolve_option_ltp(name, strike, opt_type, expiry):
-  """प्रथम 0.5s WebSocket LTP तपासतो, नसल्यास Option Chain REST मधून घेतो."""
   inst_key = _option_key_map.get((name, strike, opt_type))
   if inst_key:
     ws_px = get_live_ltp(inst_key, max_age_sec=3.0)
@@ -65,9 +62,8 @@ def _resolve_option_ltp(name, strike, opt_type, expiry):
       return float(ltp) if ltp is not None else None
   return None
 
-
 def track_open_trades_fast():
-  """दर 0.5 सेकंदांनी ओपन ट्रेड्सचे Breakeven Lock, Target, Trailing SL आणि Exit चेक करणे."""
+  """दर 0.5 सेकंदांनी WebSocket LTP वरून Breakeven Lock, Target, Trailing SL आणि Exit चेक करणे."""
   global _fast_tick_counter, _has_open_trades
   if not _has_open_trades:
     return
@@ -106,12 +102,13 @@ def track_open_trades_fast():
         cur_sl = float(trade["sl_ltp"])
         entry_px = float(trade["entry_ltp"])
         trail_cnt = int(trade.get("trail_count") or 0)
-        be_trigger = INDEX_CONFIG[name]["be_trigger"]
+        initial_reward = max(10.0, cur_target - entry_px)
 
-        # १. Target Hit -> SL ला Target वर लॉक करा आणि Target +25 वाढवा
+        # १. Target Hit -> SL ला Target वर लॉक करा आणि Target पुढे सरकवा
         if ltp >= cur_target:
+          step_up = round(max(15.0, entry_px * 0.15), 2)
           new_sl = cur_target
-          new_target = round(cur_target + 25.0, 2)
+          new_target = round(cur_target + step_up, 2)
           new_trail = trail_cnt + 1
           cur.execute(
               """UPDATE trade_signals
@@ -133,7 +130,7 @@ def track_open_trades_fast():
           continue
 
         # २. 50% Breakeven Lock -> अर्धे टार्गेट मिळाल्यावर SL Entry Price वर आणा
-        if cur_sl < entry_px and ltp >= (entry_px + be_trigger):
+        if cur_sl < entry_px and ltp >= (entry_px + (initial_reward * 0.5)):
           cur_sl = entry_px
           cur.execute(
               "UPDATE trade_signals SET sl_ltp=%s WHERE id=%s",
@@ -197,12 +194,11 @@ def track_open_trades_fast():
   finally:
     _engine_lock.release()
 
-
 def scan_for_new_signals():
-  """दर 1 सेकंदाने WebSocket Live Price + 15s Sustained Breakout तपासणे."""
+  """दर 2 सेकंदांनी Dual-Mode Strategy (ORB Breakout + EMA9/20 Momentum) तपासणे."""
   global _scan_counter, _has_open_trades
   now = now_ist()
-  if not (clock_time(9, 35) <= now.time() <= clock_time(14, 30)):
+  if not (clock_time(9, 30) <= now.time() <= clock_time(14, 45)):
     return
 
   if not _engine_lock.acquire(blocking=False):
@@ -212,13 +208,12 @@ def scan_for_new_signals():
     _scan_counter += 1
     for name, cfg in INDEX_CONFIG.items():
       try:
-        # Guard 1: 15-Minute Cooldown
+        # Guard 1: 8-Minute Smart Cooldown
         last_exit = _last_exit_time.get(name)
-        if last_exit and (now - last_exit).total_seconds() < 900:
+        if last_exit and (now - last_exit).total_seconds() < 480:
           continue
 
         with get_conn() as conn, conn.cursor() as cur:
-          # Guard 2: एका वेळी एका इंडेक्समध्ये १ पेक्षा जास्त ओपन ट्रेड नको
           cur.execute(
               "SELECT COUNT(*) AS cnt FROM trade_signals WHERE status='OPEN'"
               " AND symbol=%s",
@@ -241,6 +236,7 @@ def scan_for_new_signals():
         if df is None or len(df) < 25:
           continue
 
+        df["EMA9"] = ta.ema(df["close"], length=9)
         df["EMA20"] = ta.ema(df["close"], length=20)
         df["RSI"] = ta.rsi(df["close"], length=14)
 
@@ -254,14 +250,23 @@ def scan_for_new_signals():
         st_dir_col = [c for c in st_df.columns if c.startswith("SUPERTd_")][0]
         df["ST"] = st_df[st_dir_col]
 
+        prev_candle = df.iloc[-3]
         closed_candle = df.iloc[-2]
         live_candle = df.iloc[-1]
-        active_candle_ts = df.index[-1]
+        closed_ts = df.index[-2]
 
-        if _last_entry_candle_ts.get(name) == active_candle_ts:
+        if _last_entry_candle_ts.get(name) == closed_ts:
           continue
 
-        spot_closed = float(closed_candle["close"])
+        c_open = float(closed_candle["open"])
+        c_high = float(closed_candle["high"])
+        c_low = float(closed_candle["low"])
+        c_close = float(closed_candle["close"])
+        candle_range = c_high - c_low
+        body_ratio = (
+            abs(c_close - c_open) / candle_range if candle_range > 0 else 0.0
+        )
+
         spot_live = (
             get_live_ltp(cfg["key"], max_age_sec=3.0)
             or float(live_candle["close"])
@@ -307,70 +312,87 @@ def scan_for_new_signals():
         )
         pcr = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 1.0
 
-        # Live candle che indicators (WebSocket LTP var real-time updated)
-        ema20 = float(live_candle["EMA20"])
-        rsi = float(live_candle["RSI"])
-        adx = float(live_candle["ADX"])
-        st_value = float(live_candle["ST"])
+        ema9 = float(closed_candle["EMA9"])
+        ema20 = float(closed_candle["EMA20"])
+        prev_ema9 = float(prev_candle["EMA9"])
+        prev_ema20 = float(prev_candle["EMA20"])
+        rsi = float(closed_candle["RSI"])
+        adx = float(closed_candle["ADX"])
+        st_value = float(closed_candle["ST"])
+
         if not all(
-            math.isfinite(v) for v in (ema20, rsi, adx, st_value)
+            math.isfinite(v)
+            for v in (ema9, ema20, prev_ema9, prev_ema20, rsi, adx, st_value)
         ):
           continue
         st_dir = int(st_value)
-        ema_dist = abs(spot_live - ema20)
+        ema_dist = abs(c_close - ema20)
 
-        candidate_type, reason = None, ""
+        opt_type, setup_tag = None, ""
 
-        # V4 Live Bullish Setup (WebSocket Spot + Trend Alignment)
-        if (
-            spot_live > today_orb_high
-            and spot_live >= spot_closed
-            and spot_live > ema20
+        # --- SETUP A: ORB 5m-Closed Breakout ---
+        bull_orb = (
+            c_close > today_orb_high
+            and c_close > c_open
+            and body_ratio >= 0.45
+            and spot_live >= c_close
+            and c_close > ema20
             and ema_dist <= cfg["max_ema_dist"]
             and st_dir == 1
-            and (55.0 <= rsi <= 68.0)
-            and adx > 22.0
-            and (0.85 <= pcr <= 1.35)
-        ):
-          candidate_type = "CE"
-          reason = (
-              f"V4-WS-Bullish | RSI:{rsi:.1f} | ADX:{adx:.1f} | PCR:{pcr:.2f}"
-          )
-
-        # V4 Live Bearish Setup (WebSocket Spot + Trend Alignment)
-        elif (
-            spot_live < today_orb_low
-            and spot_live <= spot_closed
-            and spot_live < ema20
+            and (53.0 <= rsi <= 72.0)
+            and adx > 20.0
+            and (0.80 <= pcr <= 1.40)
+        )
+        bear_orb = (
+            c_close < today_orb_low
+            and c_close < c_open
+            and body_ratio >= 0.45
+            and spot_live <= c_close
+            and c_close < ema20
             and ema_dist <= cfg["max_ema_dist"]
             and st_dir == -1
-            and (35.0 <= rsi <= 45.0)
-            and adx > 22.0
-            and (0.75 <= pcr <= 1.15)
-        ):
-          candidate_type = "PE"
-          reason = (
-              f"V4-WS-Bearish | RSI:{rsi:.1f} | ADX:{adx:.1f} | PCR:{pcr:.2f}"
-          )
+            and (28.0 <= rsi <= 47.0)
+            and adx > 20.0
+            and (0.65 <= pcr <= 1.15)
+        )
 
-        # 15-Second Sustained Breakout Guard (1s fake wick trap talnyasathi)
-        opt_type = None
-        if candidate_type:
-          hold_key = (name, candidate_type)
-          other_key = (name, "PE" if candidate_type == "CE" else "CE")
-          _breakout_hold_since.pop(other_key, None)
+        # --- SETUP B: EMA 9/20 Crossover + Strong Candle Momentum ---
+        bull_ema_cross = (
+            prev_ema9 <= prev_ema20
+            and ema9 > ema20
+            and c_close > ema9
+            and c_close > c_open
+            and body_ratio >= 0.55
+            and spot_live >= c_close
+            and st_dir == 1
+            and (54.0 <= rsi <= 68.0)
+            and adx > 21.0
+            and (0.85 <= pcr <= 1.35)
+        )
+        bear_ema_cross = (
+            prev_ema9 >= prev_ema20
+            and ema9 < ema20
+            and c_close < ema9
+            and c_close < c_open
+            and body_ratio >= 0.55
+            and spot_live <= c_close
+            and st_dir == -1
+            and (32.0 <= rsi <= 46.0)
+            and adx > 21.0
+            and (0.70 <= pcr <= 1.15)
+        )
 
-          first_seen = _breakout_hold_since.get(hold_key)
-          if first_seen is None:
-            _breakout_hold_since[hold_key] = now
-          elif (now - first_seen).total_seconds() >= 15.0:
-            opt_type = candidate_type
-        else:
-          _breakout_hold_since.pop((name, "CE"), None)
-          _breakout_hold_since.pop((name, "PE"), None)
+        if bull_orb:
+          opt_type, setup_tag = "CE", "V6-ORB-Bull"
+        elif bear_orb:
+          opt_type, setup_tag = "PE", "V6-ORB-Bear"
+        elif bull_ema_cross:
+          opt_type, setup_tag = "CE", "V6-EMA-Cross-Bull"
+        elif bear_ema_cross:
+          opt_type, setup_tag = "PE", "V6-EMA-Cross-Bear"
 
         if opt_type:
-          if _skipped_candle_ts.get(name) == active_candle_ts:
+          if _skipped_candle_ts.get(name) == closed_ts:
             continue
 
           node = (
@@ -401,38 +423,59 @@ def scan_for_new_signals():
           ):
             continue
 
-          # Volume Spike Filter (>= 1.10x of last 5 candles avg)
+          # Volume Spike Filter (>= 1.15x of last 5 candles avg)
           closed_vol, avg_vol = fetch_option_5m_volume(inst_key)
           if closed_vol is None or avg_vol is None or avg_vol <= 0:
-            _skipped_candle_ts[name] = active_candle_ts
+            _skipped_candle_ts[name] = closed_ts
             logger.info(
-                "SKIPPED %s %s %s: Volume data unavailable",
+                "SKIPPED %s %s %s (%s): Volume data unavailable",
                 name,
                 atm,
                 opt_type,
+                setup_tag,
             )
             continue
 
           vol_ratio = round(closed_vol / avg_vol, 2)
-          if vol_ratio < 1.10:
-            _skipped_candle_ts[name] = active_candle_ts
+          if vol_ratio < 1.15:
+            _skipped_candle_ts[name] = closed_ts
             logger.info(
-                "SKIPPED %s %s %s: Low Volume Spike (Ratio=%.2fx < 1.10x)",
+                "SKIPPED %s %s %s (%s): Low Volume Spike (Ratio=%.2fx <"
+                " 1.15x)",
                 name,
                 atm,
                 opt_type,
+                setup_tag,
                 vol_ratio,
             )
             continue
-          reason += f" | Vol:{vol_ratio}x"
+          vol_str = f" | Vol:{vol_ratio}x"
+
+          reason = (
+              f"{setup_tag} | RSI:{rsi:.1f} | ADX:{adx:.1f} |"
+              f" PCR:{pcr:.2f}{vol_str}"
+          )
+
+          # Dynamic % SL & Target
+          sl_pts = round(
+              min(cfg["max_sl"], max(cfg["min_sl"], entry_ltp * cfg["sl_pct"])),
+              2,
+          )
+          tgt_pts = round(
+              min(
+                  cfg["max_sl"] * 1.55,
+                  max(cfg["min_sl"] * 1.55, entry_ltp * cfg["tgt_pct"]),
+              ),
+              2,
+          )
 
           lot_qty = int(
               atm_row.get("lot_size")
               or node.get("lot_size")
               or cfg["default_qty"]
           )
-          target_ltp = round(entry_ltp + cfg["tgt"], 2)
-          sl_ltp = round(entry_ltp - cfg["sl"], 2)
+          target_ltp = round(entry_ltp + tgt_pts, 2)
+          sl_ltp = round(entry_ltp - sl_pts, 2)
 
           with get_conn() as conn, conn.cursor() as cur:
             cur.execute(
@@ -454,33 +497,36 @@ def scan_for_new_signals():
                 ),
             )
           _has_open_trades = True
-          _last_entry_candle_ts[name] = active_candle_ts
-          _breakout_hold_since.clear()
+          _last_entry_candle_ts[name] = closed_ts
           if inst_key:
             _option_key_map[(name, atm, opt_type)] = inst_key
             subscribe_instruments([inst_key])
 
           logger.info(
-              "ENTRY FOUND: %s (%s) %s %s | Entry=%.2f | Target=%.2f | SL=%.2f"
-              " | Qty=%s | %s",
+              "ENTRY FOUND: %s (%s) %s %s | Entry=%.2f | Target=%.2f (+%.1f)"
+              " | SL=%.2f (-%.1f) | Qty=%s | %s",
               name,
               expiry,
               atm,
               opt_type,
               entry_ltp,
               target_ltp,
+              tgt_pts,
               sl_ltp,
+              sl_pts,
               lot_qty,
               reason,
           )
-        elif _scan_counter % 60 == 0:
+        elif _scan_counter % 30 == 0:
           logger.info(
-              "No entry for %s | Spot:%.1f (ORB:%.1f-%.1f) | EMA20:%.1f |"
-              " ST:%d | RSI:%.1f | ADX:%.1f | PCR:%.2f",
+              "No entry for %s | Spot:%.1f (5mClose:%.1f, ORB:%.1f-%.1f) |"
+              " EMA9/20:%.1f/%.1f | ST:%d | RSI:%.1f | ADX:%.1f | PCR:%.2f",
               name,
               spot_live,
+              c_close,
               today_orb_low,
               today_orb_high,
+              ema9,
               ema20,
               st_dir,
               rsi,
@@ -492,9 +538,7 @@ def scan_for_new_signals():
   finally:
     _engine_lock.release()
 
-
 scheduler = BackgroundScheduler()
-# 1. दर 0.5 सेकंदांनी WebSocket LTP वरून Breakeven / Target / SL ट्रॅक करणे
 scheduler.add_job(
     track_open_trades_fast,
     "interval",
@@ -502,19 +546,15 @@ scheduler.add_job(
     max_instances=1,
     coalesce=True,
 )
-# 2. दर 1 सेकंदाने WebSocket Live Breakout (15s sustained) स्कॅन करणे
 scheduler.add_job(
     scan_for_new_signals,
     "interval",
-    seconds=1,
+    seconds=2,
     max_instances=1,
     coalesce=True,
 )
 scheduler.start()
-logger.info(
-    "Final V4 WebSocket Strategy Engine started (1s WS Entry + 0.5s Exit)"
-)
-
+logger.info("Final V6 Dual-Strategy WebSocket Engine started")
 
 @app.get("/health")
 def health_check():
@@ -540,7 +580,6 @@ def health_check():
           "checks": checks,
       },
   )
-
 
 @app.get("/", response_class=HTMLResponse)
 def report_ui():
@@ -588,7 +627,7 @@ def report_ui():
         </tr>"""
 
   return f"""
-    <html><head><title>Final V4 Paper Trade Report</title>
+    <html><head><title>Final V6 Paper Trade Report</title>
     <meta http-equiv="refresh" content="5">
     <style>
         body {{ font-family: sans-serif; margin: 24px; background: #f0f2f5; }}
@@ -598,7 +637,7 @@ def report_ui():
         th, td {{ padding: 10px; border: 1px solid #ddd; text-align: center; }}
         th {{ background: #1e293b; color: #fff; }}
     </style></head><body>
-    <h2>⚡ Intraday Paper Trading Report — Final V4 (1s WS Entry + 0.5s Tracker)</h2>
+    <h2>⚡ Intraday Paper Trading Report — Final V6 (Dual-Strategy + 0.5s WS)</h2>
     <div class="grid">
         <div class="box"><div>Total Calls</div><h2>{len(rows)}</h2></div>
         <div class="box" style="color:#155724;"><div>Success (Green)</div><h2>{ok}</h2></div>
@@ -607,6 +646,6 @@ def report_ui():
         <div class="box"><div>Net P&L</div><h2>₹{pnl:.2f}</h2></div>
     </div>
     <table>
-        <tr><th>Time (IST)</th><th>Contract & Expiry</th><th>Entry</th><th>Target</th><th>SL</th><th>Exit</th><th>Status</th><th>Net P&L</th><th>V4 Analysis Logic</th></tr>
+        <tr><th>Time (IST)</th><th>Contract & Expiry</th><th>Entry</th><th>Target</th><th>SL</th><th>Exit</th><th>Status</th><th>Net P&L</th><th>V6 Analysis Logic</th></tr>
         {tr_html}
     </table></body></html>"""

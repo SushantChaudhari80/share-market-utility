@@ -11,26 +11,37 @@ _pool = ThreadedConnectionPool(
     minconn=1, maxconn=5, dsn=DB_URL, cursor_factory=RealDictCursor
 )
 
-
 class _PooledConn:
 
   def __init__(self):
     self._conn = _pool.getconn()
+    try:
+      if self._conn.closed:
+        raise psycopg2.InterfaceError("closed")
+      with self._conn.cursor() as cur:
+        cur.execute("SELECT 1")
+    except Exception:
+      _pool.putconn(self._conn, close=True)
+      self._conn = _pool.getconn()
 
   def __enter__(self):
     return self._conn
 
   def __exit__(self, exc_type, exc_val, exc_tb):
-    if exc_type:
-      self._conn.rollback()
-    else:
-      self._conn.commit()
-    _pool.putconn(self._conn)
-
+    try:
+      if self._conn.closed:
+        _pool.putconn(self._conn, close=True)
+        return
+      if exc_type:
+        self._conn.rollback()
+      else:
+        self._conn.commit()
+      _pool.putconn(self._conn)
+    except Exception:
+      _pool.putconn(self._conn, close=True)
 
 def get_conn():
   return _PooledConn()
-
 
 def setup_tables():
   with get_conn() as conn, conn.cursor() as cur:
