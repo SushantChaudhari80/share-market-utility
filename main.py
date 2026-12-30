@@ -2,6 +2,7 @@ from datetime import time as clock_time
 import logging
 import math
 import threading
+import time
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from db import get_conn, setup_tables
@@ -20,6 +21,7 @@ from strategy import (
     start_market_websocket,
     subscribe_instruments,
 )
+from signal_rules import setup_c_option_type
 
 logging.basicConfig(
     level=logging.INFO,
@@ -34,12 +36,15 @@ start_market_websocket()
 
 _last_entry_candle_ts = {}
 _skipped_candle_ts = {}
+_volume_retry_state = {}
 _last_exit_time = {}
 _option_key_map = {}
 _fast_tick_counter = 0
 _scan_counter = 0
 _has_open_trades = True
 _engine_lock = threading.Lock()
+_volume_retry_interval_sec = 10.0
+_volume_max_wait_sec = 120.0
 
 def _resolve_option_ltp(name, strike, opt_type, expiry):
   inst_key = _option_key_map.get((name, strike, opt_type))
@@ -117,9 +122,10 @@ def track_open_trades_fast():
               (new_sl, new_target, new_trail, trade["id"]),
           )
           logger.info(
-              "TARGET HIT & TRAILED (#%d): %s %s %s | LTP:%.2f | Locked"
-              " SL:%.2f | New Target:%.2f",
+              "TARGET HIT & TRAILED (#%d): %s | %s %s %s | LTP:%.2f |"
+              " Locked SL:%.2f | New Target:%.2f",
               new_trail,
+              trade.get("setup_tag") or "Legacy",
               name,
               strike,
               opt_type,
@@ -137,7 +143,9 @@ def track_open_trades_fast():
               (cur_sl, trade["id"]),
           )
           logger.info(
-              "BREAKEVEN LOCKED: %s %s %s | LTP:%.2f | SL moved to Entry:%.2f",
+              "BREAKEVEN LOCKED: %s | %s %s %s | LTP:%.2f |"
+              " SL moved to Entry:%.2f",
+              trade.get("setup_tag") or "Legacy",
               name,
               strike,
               opt_type,
@@ -166,9 +174,10 @@ def track_open_trades_fast():
           )
           _last_exit_time[name] = now
           logger.info(
-              "%s (%s): %s %s %s | exit=%.2f | Net P&L=₹%.2f",
+              "%s (%s): %s | %s %s %s | exit=%.2f | Net P&L=₹%.2f",
               exit_reason,
               status,
+              trade.get("setup_tag") or "Legacy",
               name,
               strike,
               opt_type,
@@ -310,7 +319,18 @@ def scan_for_new_signals():
             )
             for r in chain
         )
-        pcr = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 1.0
+        if (
+            not math.isfinite(total_ce_oi)
+            or not math.isfinite(total_pe_oi)
+            or total_ce_oi <= 0
+        ):
+          logger.info(
+              "SKIPPED %s %s: PCR unavailable from option-chain OI",
+              name,
+              closed_ts,
+          )
+          continue
+        pcr = round(total_pe_oi / total_ce_oi, 2)
 
         ema9 = float(closed_candle["EMA9"])
         ema20 = float(closed_candle["EMA20"])
@@ -391,6 +411,29 @@ def scan_for_new_signals():
         elif bear_ema_cross:
           opt_type, setup_tag = "PE", "V6-EMA-Cross-Bear"
 
+        if opt_type is None:
+          setup_c_type = setup_c_option_type(
+              c_open=c_open,
+              c_high=c_high,
+              c_low=c_low,
+              c_close=c_close,
+              spot_live=spot_live,
+              ema9=ema9,
+              ema20=ema20,
+              rsi=rsi,
+              adx=adx,
+              pcr=pcr,
+              st_dir=st_dir,
+              body_ratio=body_ratio,
+          )
+          if setup_c_type:
+            opt_type = setup_c_type
+            setup_tag = (
+                "V6-SetupC-EMA9-Pullback-Bull"
+                if opt_type == "CE"
+                else "V6-SetupC-EMA9-Pullback-Bear"
+            )
+
         if opt_type:
           if _skipped_candle_ts.get(name) == closed_ts:
             continue
@@ -424,18 +467,58 @@ def scan_for_new_signals():
             continue
 
           # Volume Spike Filter (>= 1.15x of last 5 candles avg)
+          retry_state = _volume_retry_state.get(name)
+          now_monotonic = time.monotonic()
+          if retry_state and retry_state["candle_ts"] == closed_ts:
+            elapsed = now_monotonic - retry_state["first_attempt"]
+            if elapsed >= _volume_max_wait_sec:
+              _volume_retry_state.pop(name, None)
+              _skipped_candle_ts[name] = closed_ts
+              logger.warning(
+                  "SKIPPED %s %s %s (%s): Volume data unavailable after "
+                  "%.0fs of retries",
+                  name,
+                  atm,
+                  opt_type,
+                  setup_tag,
+                  _volume_max_wait_sec,
+              )
+              continue
+            if (
+                now_monotonic - retry_state["last_attempt"]
+                < _volume_retry_interval_sec
+            ):
+              continue
+          else:
+            retry_state = None
+
           closed_vol, avg_vol = fetch_option_5m_volume(inst_key)
-          if closed_vol is None or avg_vol is None or avg_vol <= 0:
-            _skipped_candle_ts[name] = closed_ts
-            logger.info(
-                "SKIPPED %s %s %s (%s): Volume data unavailable",
+          if (
+              closed_vol is None
+              or avg_vol is None
+              or not math.isfinite(closed_vol)
+              or not math.isfinite(avg_vol)
+              or avg_vol <= 0
+          ):
+            if retry_state is None:
+              retry_state = {
+                  "candle_ts": closed_ts,
+                  "first_attempt": now_monotonic,
+              }
+              _volume_retry_state[name] = retry_state
+            retry_state["last_attempt"] = now_monotonic
+            logger.warning(
+                "Volume data unavailable for %s %s %s (%s); retrying for "
+                "up to %.0fs",
                 name,
                 atm,
                 opt_type,
                 setup_tag,
+                _volume_max_wait_sec,
             )
             continue
 
+          _volume_retry_state.pop(name, None)
           vol_ratio = round(closed_vol / avg_vol, 2)
           if vol_ratio < 1.15:
             _skipped_candle_ts[name] = closed_ts
@@ -453,7 +536,10 @@ def scan_for_new_signals():
 
           reason = (
               f"{setup_tag} | RSI:{rsi:.1f} | ADX:{adx:.1f} |"
-              f" PCR:{pcr:.2f}{vol_str}"
+              f" PCR:{pcr:.2f} | EMA9:{ema9:.2f} | EMA20:{ema20:.2f} |"
+              f" Body:{body_ratio:.2f} | Candle:{closed_ts} |"
+              f" OHLC:{c_open:.2f}/{c_high:.2f}/{c_low:.2f}/{c_close:.2f}"
+              f"{vol_str}"
           )
 
           # Dynamic % SL & Target
@@ -481,8 +567,8 @@ def scan_for_new_signals():
             cur.execute(
                 """INSERT INTO trade_signals
                    (created_at, symbol, strike, opt_type, expiry, entry_ltp,
-                    target_ltp, sl_ltp, qty, trail_count, reason)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s)""",
+                    target_ltp, sl_ltp, qty, trail_count, setup_tag, reason)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s,%s)""",
                 (
                     now,
                     name,
@@ -493,6 +579,7 @@ def scan_for_new_signals():
                     target_ltp,
                     sl_ltp,
                     lot_qty,
+                    setup_tag,
                     reason,
                 ),
             )
@@ -554,7 +641,7 @@ scheduler.add_job(
     coalesce=True,
 )
 scheduler.start()
-logger.info("Final V6 Dual-Strategy WebSocket Engine started")
+logger.info("V6 Three-Setup WebSocket Engine started")
 
 @app.get("/health")
 def health_check():
@@ -597,6 +684,32 @@ def report_ui():
   pnl = sum(float(r["net_pnl"]) for r in rows)
   acc = round((ok / (ok + fail)) * 100, 1) if (ok + fail) else 0
 
+  setup_stats = {}
+  for row in rows:
+    tag = row.get("setup_tag") or (
+        (row.get("reason") or "Legacy").split(" | ", 1)[0]
+    )
+    stats = setup_stats.setdefault(
+        tag, {"calls": 0, "wins": 0, "losses": 0, "pnl": 0.0}
+    )
+    stats["calls"] += 1
+    stats["wins"] += row["status"] == "SUCCESS"
+    stats["losses"] += row["status"] == "FAIL"
+    stats["pnl"] += float(row["net_pnl"])
+
+  setup_rows = ""
+  for tag, stats in sorted(setup_stats.items()):
+    closed = stats["wins"] + stats["losses"]
+    setup_accuracy = (
+        round((stats["wins"] / closed) * 100, 1) if closed else 0
+    )
+    setup_rows += f"""
+        <tr>
+            <td>{tag}</td><td>{stats['calls']}</td>
+            <td>{stats['wins']}</td><td>{stats['losses']}</td>
+            <td>{setup_accuracy}%</td><td>₹{stats['pnl']:.2f}</td>
+        </tr>"""
+
   tr_html = ""
   for r in rows:
     bg = (
@@ -613,11 +726,28 @@ def report_ui():
     trail_badge = (
         f" (T+{r['trail_count']})" if (r.get("trail_count") or 0) > 0 else ""
     )
+    setup_tag = r.get("setup_tag") or (
+        (r.get("reason") or "Legacy").split(" | ", 1)[0]
+    )
+    live_option_ltp = None
+    if r["status"] == "OPEN":
+      option_key = _option_key_map.get(
+          (r["symbol"], int(r["strike"]), r["opt_type"])
+      )
+      if option_key:
+        live_option_ltp = get_live_ltp(option_key, max_age_sec=5.0)
+    live_option_ltp_display = (
+        f"₹{live_option_ltp:.2f}"
+        if live_option_ltp is not None
+        else ("Unavailable" if r["status"] == "OPEN" else "—")
+    )
     tr_html += f"""
         <tr style="background:{bg}; color:{fg}; font-weight:600;">
             <td>{r['created_at'].strftime('%H:%M:%S')}</td>
             <td>{r['symbol']} {exp_str} {r['strike']} {r['opt_type']}{trail_badge}</td>
+            <td>{setup_tag}</td>
             <td>₹{r['entry_ltp']}</td>
+            <td>{live_option_ltp_display}</td>
             <td>₹{r['target_ltp']}</td>
             <td>₹{r['sl_ltp']}</td>
             <td>{r['exit_ltp'] or '-'}</td>
@@ -627,7 +757,7 @@ def report_ui():
         </tr>"""
 
   return f"""
-    <html><head><title>Final V6 Paper Trade Report</title>
+    <html><head><title>V6 Three-Setup Paper Trade Report</title>
     <meta http-equiv="refresh" content="5">
     <style>
         body {{ font-family: sans-serif; margin: 24px; background: #f0f2f5; }}
@@ -637,7 +767,7 @@ def report_ui():
         th, td {{ padding: 10px; border: 1px solid #ddd; text-align: center; }}
         th {{ background: #1e293b; color: #fff; }}
     </style></head><body>
-    <h2>⚡ Intraday Paper Trading Report — Final V6 (Dual-Strategy + 0.5s WS)</h2>
+    <h2>⚡ Intraday Paper Trading Report — V6 Three-Setup + 0.5s WS</h2>
     <div class="grid">
         <div class="box"><div>Total Calls</div><h2>{len(rows)}</h2></div>
         <div class="box" style="color:#155724;"><div>Success (Green)</div><h2>{ok}</h2></div>
@@ -645,7 +775,17 @@ def report_ui():
         <div class="box"><div>Accuracy</div><h2>{acc}%</h2></div>
         <div class="box"><div>Net P&L</div><h2>₹{pnl:.2f}</h2></div>
     </div>
+    <h3>Today's results by setup (paper trades)</h3>
     <table>
-        <tr><th>Time (IST)</th><th>Contract & Expiry</th><th>Entry</th><th>Target</th><th>SL</th><th>Exit</th><th>Status</th><th>Net P&L</th><th>V6 Analysis Logic</th></tr>
+        <tr><th>Setup</th><th>Calls</th><th>Wins</th><th>Losses</th>
+            <th>Accuracy</th><th>Net P&amp;L</th></tr>
+        {setup_rows}
+    </table>
+    <h3>Trade details</h3>
+    <table>
+        <tr><th>Time (IST)</th><th>Contract & Expiry</th><th>Setup</th>
+            <th>Entry</th><th title="Fresh option WebSocket quote, up to 5s old">Live Option LTP</th>
+            <th>Target</th><th>SL</th><th>Exit</th>
+            <th>Status</th><th>Net P&amp;L</th><th>Signal details</th></tr>
         {tr_html}
     </table></body></html>"""

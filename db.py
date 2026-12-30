@@ -62,10 +62,15 @@ def setup_tables():
                 status VARCHAR(15) DEFAULT 'OPEN',
                 net_pnl NUMERIC(10,2) DEFAULT 0,
                 trail_count INT DEFAULT 0,
+                setup_tag VARCHAR(50),
                 reason TEXT
             );
         """)
     cur.execute("""
             ALTER TABLE trade_signals
             ADD COLUMN IF NOT EXISTS trail_count INT DEFAULT 0;
+        """)
+    cur.execute("""
+            ALTER TABLE trade_signals
+            ADD COLUMN IF NOT EXISTS setup_tag VARCHAR(50);
         """)
