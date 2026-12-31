@@ -1,3 +1,4 @@
+from datetime import date as calendar_date
 from datetime import time as clock_time
 import logging
 import math
@@ -669,13 +670,14 @@ def health_check():
   )
 
 @app.get("/", response_class=HTMLResponse)
-def report_ui():
+def report_ui(report_date: calendar_date | None = None):
   today_date = now_ist().date()
+  selected_date = report_date or today_date
   with get_conn() as conn, conn.cursor() as cur:
     cur.execute(
         "SELECT * FROM trade_signals WHERE DATE(created_at) = %s ORDER BY id"
         " DESC",
-        (today_date,),
+        (selected_date,),
     )
     rows = cur.fetchall()
 
@@ -709,6 +711,11 @@ def report_ui():
             <td>{stats['wins']}</td><td>{stats['losses']}</td>
             <td>{setup_accuracy}%</td><td>₹{stats['pnl']:.2f}</td>
         </tr>"""
+  if not setup_rows:
+    setup_rows = (
+        f'<tr><td colspan="6">No calls recorded for '
+        f'{selected_date.strftime("%d %b %Y")}.</td></tr>'
+    )
 
   tr_html = ""
   for r in rows:
@@ -755,6 +762,11 @@ def report_ui():
             <td>₹{r['net_pnl']}</td>
             <td style="font-size:12px;">{r['reason']}</td>
         </tr>"""
+  if not tr_html:
+    tr_html = (
+        f'<tr><td colspan="11">No calls recorded for '
+        f'{selected_date.strftime("%d %b %Y")}.</td></tr>'
+    )
 
   return f"""
     <html><head><title>V6 Three-Setup Paper Trade Report</title>
@@ -766,16 +778,26 @@ def report_ui():
         table {{ width: 100%; border-collapse: collapse; background: #fff; }}
         th, td {{ padding: 10px; border: 1px solid #ddd; text-align: center; }}
         th {{ background: #1e293b; color: #fff; }}
+        .date-filter {{ display: flex; align-items: center; gap: 10px; margin-bottom: 20px; }}
+        .date-filter button, .date-filter a {{ padding: 8px 12px; }}
     </style></head><body>
     <h2>⚡ Intraday Paper Trading Report — V6 Three-Setup + 0.5s WS</h2>
+    <form class="date-filter" method="get" action="/">
+        <label for="report-date">Trading date</label>
+        <input id="report-date" name="report_date" type="date"
+               value="{selected_date.isoformat()}" max="{today_date.isoformat()}"
+               required>
+        <button type="submit">View date</button>
+        <a href="/">Today</a>
+    </form>
     <div class="grid">
-        <div class="box"><div>Total Calls</div><h2>{len(rows)}</h2></div>
+        <div class="box"><div>Calls on {selected_date.strftime("%d %b %Y")}</div><h2>{len(rows)}</h2></div>
         <div class="box" style="color:#155724;"><div>Success (Green)</div><h2>{ok}</h2></div>
         <div class="box" style="color:#721c24;"><div>Fail (Red)</div><h2>{fail}</h2></div>
         <div class="box"><div>Accuracy</div><h2>{acc}%</h2></div>
         <div class="box"><div>Net P&L</div><h2>₹{pnl:.2f}</h2></div>
     </div>
-    <h3>Today's results by setup (paper trades)</h3>
+    <h3>Results by setup — {selected_date.strftime("%d %b %Y")}</h3>
     <table>
         <tr><th>Setup</th><th>Calls</th><th>Wins</th><th>Losses</th>
             <th>Accuracy</th><th>Net P&amp;L</th></tr>
