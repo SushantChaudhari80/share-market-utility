@@ -1,5 +1,6 @@
 from datetime import date as calendar_date
 from datetime import time as clock_time
+from datetime import timedelta
 import logging
 import math
 import threading
@@ -23,9 +24,11 @@ from strategy import (
     subscribe_instruments,
 )
 from signal_rules import (
+    higher_timeframe_trend_allows,
     premium_risk_points,
     setup_c_option_type,
     setup_d_option_type,
+    setup_e_pdh_pdl_retest_option_type,
 )
 
 logging.basicConfig(
@@ -308,6 +311,11 @@ def scan_for_new_signals(symbol: str | None = None):
         if df is None or len(df) < 25:
           continue
 
+        candles_15m = df.attrs.get("candles_15m")
+        if candles_15m is None or len(candles_15m) < 20:
+          continue
+        ema20_15m_series = ta.ema(candles_15m["close"], length=20)
+
         df["EMA9"] = ta.ema(df["close"], length=9)
         df["EMA20"] = ta.ema(df["close"], length=20)
         df["ATR14"] = ta.atr(
@@ -329,6 +337,17 @@ def scan_for_new_signals(symbol: str | None = None):
         closed_candle = df.iloc[-2]
         live_candle = df.iloc[-1]
         closed_ts = df.index[-2]
+
+        latest_closed_15m = (
+            (closed_ts + timedelta(minutes=5)).floor("15min")
+            - timedelta(minutes=15)
+        )
+        htf_ema_values = ema20_15m_series.loc[:latest_closed_15m].dropna()
+        if htf_ema_values.empty:
+          continue
+        ema20_15m = float(htf_ema_values.iloc[-1])
+        if not math.isfinite(ema20_15m):
+          continue
 
         if _last_entry_candle_ts.get(name) == closed_ts:
           continue
@@ -372,6 +391,8 @@ def scan_for_new_signals(symbol: str | None = None):
           continue
         today_orb_high = float(orb_df["high"].max())
         today_orb_low = float(orb_df["low"].min())
+        pdh = df.attrs.get("previous_day_high")
+        pdl = df.attrs.get("previous_day_low")
         closed_today = today_df.loc[:closed_ts]
         total_session_volume = float(closed_today["vol"].sum())
         vwap = (
@@ -499,11 +520,25 @@ def scan_for_new_signals(symbol: str | None = None):
             and adx > 21.0
             and (0.70 <= pcr <= 1.15)
         )
+        pdh_pdl_retest = setup_e_pdh_pdl_retest_option_type(
+            c_open=c_open,
+            c_high=c_high,
+            c_low=c_low,
+            c_close=c_close,
+            pdh=pdh,
+            pdl=pdl,
+            adx=adx,
+            st_dir=st_dir,
+        )
 
         if bull_orb:
           opt_type, setup_tag = "CE", "V6-ORB-Bull"
         elif bear_orb:
           opt_type, setup_tag = "PE", "V6-ORB-Bear"
+        elif pdh_pdl_retest == "CE":
+          opt_type, setup_tag = "CE", "V7-PDH-Retest-Bull"
+        elif pdh_pdl_retest == "PE":
+          opt_type, setup_tag = "PE", "V7-PDL-Retest-Bear"
         elif bull_ema_cross:
           opt_type, setup_tag = "CE", "V6-EMA-Cross-Bull"
         elif bear_ema_cross:
@@ -551,6 +586,11 @@ def scan_for_new_signals(symbol: str | None = None):
                 if opt_type == "CE"
                 else "V7-SetupD-EMA20-Bounce-Bear"
             )
+
+        if opt_type and not higher_timeframe_trend_allows(
+            opt_type, spot_live, ema20_15m
+        ):
+          opt_type, setup_tag = None, ""
 
         if opt_type:
           if _skipped_candle_ts.get(name) == closed_ts:

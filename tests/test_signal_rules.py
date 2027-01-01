@@ -1,9 +1,11 @@
 import unittest
 
 from signal_rules import (
+    higher_timeframe_trend_allows,
     premium_risk_points,
     setup_c_option_type,
     setup_d_option_type,
+    setup_e_pdh_pdl_retest_option_type,
 )
 
 
@@ -154,6 +156,71 @@ class SetupDBounceTests(unittest.TestCase):
 
     self.assertEqual(bullish, "CE")
     self.assertEqual(bearish, "PE")
+
+
+class SetupEPdhPdlRetestTests(unittest.TestCase):
+
+  def test_pdh_retest_returns_call(self):
+    option_type = setup_e_pdh_pdl_retest_option_type(
+        c_open=100.5,
+        c_high=102.0,
+        c_low=99.9,
+        c_close=101.0,
+        pdh=100.0,
+        pdl=90.0,
+        adx=20.1,
+        st_dir=1,
+    )
+
+    self.assertEqual(option_type, "CE")
+
+  def test_pdl_retest_returns_put(self):
+    option_type = setup_e_pdh_pdl_retest_option_type(
+        c_open=99.5,
+        c_high=100.04,
+        c_low=98.0,
+        c_close=99.0,
+        pdh=110.0,
+        pdl=100.0,
+        adx=20.1,
+        st_dir=-1,
+    )
+
+    self.assertEqual(option_type, "PE")
+
+  def test_retests_require_breakout_and_confirming_trend(self):
+    kwargs = {
+        "c_open": 101.0,
+        "c_high": 102.0,
+        "c_low": 99.9,
+        "c_close": 101.0,
+        "pdh": 100.0,
+        "pdl": 90.0,
+        "adx": 20.1,
+        "st_dir": 1,
+    }
+
+    self.assertIsNone(
+        setup_e_pdh_pdl_retest_option_type(**{**kwargs, "c_close": 99.0})
+    )
+    self.assertIsNone(
+        setup_e_pdh_pdl_retest_option_type(**{**kwargs, "adx": 20.0})
+    )
+    self.assertIsNone(
+        setup_e_pdh_pdl_retest_option_type(**{**kwargs, "st_dir": -1})
+    )
+
+
+class HigherTimeframeTrendTests(unittest.TestCase):
+
+  def test_only_allows_trades_aligned_with_ema20(self):
+    self.assertTrue(higher_timeframe_trend_allows("CE", 101.0, 100.0))
+    self.assertFalse(higher_timeframe_trend_allows("CE", 100.0, 100.0))
+    self.assertFalse(higher_timeframe_trend_allows("CE", 99.0, 100.0))
+    self.assertTrue(higher_timeframe_trend_allows("PE", 99.0, 100.0))
+    self.assertFalse(higher_timeframe_trend_allows("PE", 100.0, 100.0))
+    self.assertFalse(higher_timeframe_trend_allows("PE", 101.0, 100.0))
+    self.assertFalse(higher_timeframe_trend_allows("CE", float("nan"), 100.0))
 
 
 class PremiumRiskTests(unittest.TestCase):

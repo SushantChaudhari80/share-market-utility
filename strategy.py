@@ -298,6 +298,31 @@ def fetch_5m_candles(inst_key):
       })
       .dropna()
   )
+  df_15m = (
+      df.resample("15min")
+      .agg({
+          "open": "first",
+          "high": "max",
+          "low": "min",
+          "close": "last",
+          "vol": "sum",
+      })
+      .dropna()
+  )
+  previous_dates = [
+      session_date
+      for session_date in set(df.index.date)
+      if session_date < now.date()
+  ]
+  if previous_dates:
+    previous_day = max(previous_dates)
+    previous_day_candles = df[df.index.date == previous_day]
+    df_5m.attrs["previous_day_high"] = float(previous_day_candles["high"].max())
+    df_5m.attrs["previous_day_low"] = float(previous_day_candles["low"].min())
+  else:
+    df_5m.attrs["previous_day_high"] = None
+    df_5m.attrs["previous_day_low"] = None
+  df_5m.attrs["candles_15m"] = df_15m
   return df_5m
 
 def fetch_option_5m_volume(opt_inst_key):
