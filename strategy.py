@@ -36,27 +36,21 @@ _retry = Retry(
 _http = requests.Session()
 _http.mount("https://", HTTPAdapter(max_retries=_retry))
 
-# V6 Config: Dynamic % Target/SL (Expiry & Non-Expiry Safe)
+# V7 Config: ATR- and Delta-aware option risk (Expiry & Non-Expiry Safe)
 INDEX_CONFIG = {
     "NIFTY": {
         "key": "NSE_INDEX|Nifty 50",
         "step": 50,
         "default_qty": 75,
-        "tgt_pct": 0.24,
-        "sl_pct": 0.15,
-        "min_sl": 10.0,
-        "max_sl": 22.0,
         "max_ema_dist": 90.0,
+        "max_orb_distance": 55.0,
     },
     "BANKNIFTY": {
         "key": "NSE_INDEX|Nifty Bank",
         "step": 100,
         "default_qty": 30,
-        "tgt_pct": 0.26,
-        "sl_pct": 0.17,
-        "min_sl": 18.0,
-        "max_sl": 38.0,
         "max_ema_dist": 250.0,
+        "max_orb_distance": 140.0,
     },
 }
 

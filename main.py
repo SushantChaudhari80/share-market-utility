@@ -22,7 +22,11 @@ from strategy import (
     start_market_websocket,
     subscribe_instruments,
 )
-from signal_rules import setup_c_option_type
+from signal_rules import (
+    premium_risk_points,
+    setup_c_option_type,
+    setup_d_option_type,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -41,9 +45,12 @@ _volume_retry_state = {}
 _last_exit_time = {}
 _option_key_map = {}
 _fast_tick_counter = 0
-_scan_counter = 0
+_scan_counter = {name: 0 for name in INDEX_CONFIG}
 _has_open_trades = True
 _engine_lock = threading.Lock()
+_open_trade_state_lock = threading.Lock()
+_symbol_locks = {name: threading.Lock() for name in INDEX_CONFIG}
+_spot_reversal_cache = {}
 _volume_retry_interval_sec = 10.0
 _volume_max_wait_sec = 120.0
 
@@ -68,6 +75,43 @@ def _resolve_option_ltp(name, strike, opt_type, expiry):
       return float(ltp) if ltp is not None else None
   return None
 
+def _spot_trend_reversal(name, opt_type):
+  cached = _spot_reversal_cache.get(name)
+  now_epoch = time.monotonic()
+  if cached and now_epoch - cached["checked_at"] < 4.0:
+    return cached["exit"]
+
+  df = fetch_5m_candles(INDEX_CONFIG[name]["key"])
+  if df is None or len(df) < 25:
+    return False
+
+  ema20 = ta.ema(df["close"], length=20)
+  st_df = ta.supertrend(
+      df["high"], df["low"], df["close"], length=7, multiplier=2
+  )
+  st_dir_col = [
+      column for column in st_df.columns if column.startswith("SUPERTd_")
+  ][0]
+  closed_close = float(df["close"].iloc[-2])
+  closed_ema20 = float(ema20.iloc[-2])
+  closed_st = float(st_df[st_dir_col].iloc[-2])
+  if not all(
+      math.isfinite(value)
+      for value in (closed_close, closed_ema20, closed_st)
+  ):
+    return False
+
+  should_exit = (
+      closed_close < closed_ema20 and int(closed_st) == -1
+      if opt_type == "CE"
+      else closed_close > closed_ema20 and int(closed_st) == 1
+  )
+  _spot_reversal_cache[name] = {
+      "checked_at": now_epoch,
+      "exit": should_exit,
+  }
+  return should_exit
+
 def track_open_trades_fast():
   """दर 0.5 सेकंदांनी WebSocket LTP वरून Breakeven Lock, Target, Trailing SL आणि Exit चेक करणे."""
   global _fast_tick_counter, _has_open_trades
@@ -84,10 +128,11 @@ def track_open_trades_fast():
   try:
     _fast_tick_counter += 1
     with get_conn() as conn, conn.cursor() as cur:
-      cur.execute("SELECT * FROM trade_signals WHERE status='OPEN'")
-      open_trades = cur.fetchall()
+      with _open_trade_state_lock:
+        cur.execute("SELECT * FROM trade_signals WHERE status='OPEN'")
+        open_trades = cur.fetchall()
+        _has_open_trades = bool(open_trades)
       if not open_trades:
-        _has_open_trades = False
         return
 
       for trade in open_trades:
@@ -104,6 +149,7 @@ def track_open_trades_fast():
         if ltp is None:
           continue
 
+        spot_reversal = _spot_trend_reversal(name, opt_type)
         cur_target = float(trade["target_ltp"])
         cur_sl = float(trade["sl_ltp"])
         entry_px = float(trade["entry_ltp"])
@@ -111,7 +157,7 @@ def track_open_trades_fast():
         initial_reward = max(10.0, cur_target - entry_px)
 
         # १. Target Hit -> SL ला Target वर लॉक करा आणि Target पुढे सरकवा
-        if ltp >= cur_target:
+        if ltp >= cur_target and not spot_reversal:
           step_up = round(max(15.0, entry_px * 0.15), 2)
           new_sl = cur_target
           new_target = round(cur_target + step_up, 2)
@@ -136,16 +182,20 @@ def track_open_trades_fast():
           )
           continue
 
-        # २. 50% Breakeven Lock -> अर्धे टार्गेट मिळाल्यावर SL Entry Price वर आणा
-        if cur_sl < entry_px and ltp >= (entry_px + (initial_reward * 0.5)):
-          cur_sl = entry_px
+        # २. 50% Breakeven Lock -> अर्धे टार्गेट मिळाल्यावर SL entry + costs वर आणा
+        if (
+            not spot_reversal
+            and cur_sl < entry_px
+            and ltp >= (entry_px + (initial_reward * 0.5))
+        ):
+          cur_sl = round(entry_px + 2.50, 2)
           cur.execute(
               "UPDATE trade_signals SET sl_ltp=%s WHERE id=%s",
               (cur_sl, trade["id"]),
           )
           logger.info(
               "BREAKEVEN LOCKED: %s | %s %s %s | LTP:%.2f |"
-              " SL moved to Entry:%.2f",
+              " SL moved to Entry + ₹2.50:%.2f",
               trade.get("setup_tag") or "Legacy",
               name,
               strike,
@@ -156,7 +206,10 @@ def track_open_trades_fast():
 
         # ३. Stop-Loss किंवा 15:20 Time Exit
         exit_reason, exit_px = None, None
-        if ltp <= cur_sl:
+        if spot_reversal:
+          exit_reason = "SPOT TREND REVERSAL"
+          exit_px = ltp
+        elif ltp <= cur_sl:
           exit_reason = "SL HIT"
           exit_px = ltp
         elif now.hour == 15 and now.minute >= 20:
@@ -204,23 +257,32 @@ def track_open_trades_fast():
   finally:
     _engine_lock.release()
 
-def scan_for_new_signals():
-  """दर 2 सेकंदांनी Dual-Mode Strategy (ORB Breakout + EMA9/20 Momentum) तपासणे."""
-  global _scan_counter, _has_open_trades
+def scan_for_new_signals(symbol: str | None = None):
+  """दर 2 सेकंदांनी प्रत्येक index साठी स्वतंत्रपणे signals तपासणे."""
+  global _has_open_trades
   now = now_ist()
   if not (clock_time(9, 30) <= now.time() <= clock_time(14, 45)):
     return
 
-  if not _engine_lock.acquire(blocking=False):
+  if symbol is None:
+    for index_name in INDEX_CONFIG:
+      scan_for_new_signals(index_name)
+    return
+
+  symbol_lock = _symbol_locks.get(symbol)
+  if symbol_lock is None:
+    raise ValueError(f"Unsupported index symbol: {symbol}")
+  if not symbol_lock.acquire(blocking=False):
     return
 
   try:
-    _scan_counter += 1
+    _scan_counter[symbol] += 1
     for name, cfg in INDEX_CONFIG.items():
+      if name != symbol:
+        continue
       try:
-        # Guard 1: 8-Minute Smart Cooldown
         last_exit = _last_exit_time.get(name)
-        if last_exit and (now - last_exit).total_seconds() < 480:
+        if last_exit and (now - last_exit).total_seconds() < 300:
           continue
 
         with get_conn() as conn, conn.cursor() as cur:
@@ -248,6 +310,9 @@ def scan_for_new_signals():
 
         df["EMA9"] = ta.ema(df["close"], length=9)
         df["EMA20"] = ta.ema(df["close"], length=20)
+        df["ATR14"] = ta.atr(
+            df["high"], df["low"], df["close"], length=14
+        )
         df["RSI"] = ta.rsi(df["close"], length=14)
 
         adx_df = ta.adx(df["high"], df["low"], df["close"], length=14)
@@ -255,7 +320,7 @@ def scan_for_new_signals():
         df["ADX"] = adx_df[adx_col]
 
         st_df = ta.supertrend(
-            df["high"], df["low"], df["close"], length=10, multiplier=3
+            df["high"], df["low"], df["close"], length=7, multiplier=2
         )
         st_dir_col = [c for c in st_df.columns if c.startswith("SUPERTd_")][0]
         df["ST"] = st_df[st_dir_col]
@@ -307,6 +372,26 @@ def scan_for_new_signals():
           continue
         today_orb_high = float(orb_df["high"].max())
         today_orb_low = float(orb_df["low"].min())
+        closed_today = today_df.loc[:closed_ts]
+        total_session_volume = float(closed_today["vol"].sum())
+        vwap = (
+            float(
+                (
+                    (
+                        (
+                            closed_today["high"]
+                            + closed_today["low"]
+                            + closed_today["close"]
+                        )
+                        / 3
+                    )
+                    * closed_today["vol"]
+                ).sum()
+                / total_session_volume
+            )
+            if total_session_volume > 0
+            else float("nan")
+        )
 
         total_ce_oi = sum(
             float(
@@ -339,11 +424,21 @@ def scan_for_new_signals():
         prev_ema20 = float(prev_candle["EMA20"])
         rsi = float(closed_candle["RSI"])
         adx = float(closed_candle["ADX"])
+        atr14 = float(closed_candle["ATR14"])
         st_value = float(closed_candle["ST"])
 
         if not all(
             math.isfinite(v)
-            for v in (ema9, ema20, prev_ema9, prev_ema20, rsi, adx, st_value)
+            for v in (
+                ema9,
+                ema20,
+                prev_ema9,
+                prev_ema20,
+                rsi,
+                adx,
+                atr14,
+                st_value,
+            )
         ):
           continue
         st_dir = int(st_value)
@@ -354,6 +449,7 @@ def scan_for_new_signals():
         # --- SETUP A: ORB 5m-Closed Breakout ---
         bull_orb = (
             c_close > today_orb_high
+            and abs(c_close - today_orb_high) <= cfg["max_orb_distance"]
             and c_close > c_open
             and body_ratio >= 0.45
             and spot_live >= c_close
@@ -366,6 +462,7 @@ def scan_for_new_signals():
         )
         bear_orb = (
             c_close < today_orb_low
+            and abs(c_close - today_orb_low) <= cfg["max_orb_distance"]
             and c_close < c_open
             and body_ratio >= 0.45
             and spot_live <= c_close
@@ -435,6 +532,26 @@ def scan_for_new_signals():
                 else "V6-SetupC-EMA9-Pullback-Bear"
             )
 
+        if opt_type is None:
+          setup_d_type = setup_d_option_type(
+              c_open=c_open,
+              c_high=c_high,
+              c_low=c_low,
+              c_close=c_close,
+              spot_live=spot_live,
+              ema20=ema20,
+              vwap=vwap,
+              adx=adx,
+              st_dir=st_dir,
+          )
+          if setup_d_type:
+            opt_type = setup_d_type
+            setup_tag = (
+                "V7-SetupD-EMA20-Bounce-Bull"
+                if opt_type == "CE"
+                else "V7-SetupD-EMA20-Bounce-Bear"
+            )
+
         if opt_type:
           if _skipped_candle_ts.get(name) == closed_ts:
             continue
@@ -464,6 +581,7 @@ def scan_for_new_signals():
               or delta < 0.45
               or delta > 1.0
               or entry_ltp < 50
+              or atr14 <= 0
           ):
             continue
 
@@ -543,18 +661,7 @@ def scan_for_new_signals():
               f"{vol_str}"
           )
 
-          # Dynamic % SL & Target
-          sl_pts = round(
-              min(cfg["max_sl"], max(cfg["min_sl"], entry_ltp * cfg["sl_pct"])),
-              2,
-          )
-          tgt_pts = round(
-              min(
-                  cfg["max_sl"] * 1.55,
-                  max(cfg["min_sl"] * 1.55, entry_ltp * cfg["tgt_pct"]),
-              ),
-              2,
-          )
+          sl_pts, tgt_pts = premium_risk_points(atr14, delta, entry_ltp)
 
           lot_qty = int(
               atm_row.get("lot_size")
@@ -564,27 +671,28 @@ def scan_for_new_signals():
           target_ltp = round(entry_ltp + tgt_pts, 2)
           sl_ltp = round(entry_ltp - sl_pts, 2)
 
-          with get_conn() as conn, conn.cursor() as cur:
-            cur.execute(
-                """INSERT INTO trade_signals
-                   (created_at, symbol, strike, opt_type, expiry, entry_ltp,
-                    target_ltp, sl_ltp, qty, trail_count, setup_tag, reason)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s,%s)""",
-                (
-                    now,
-                    name,
-                    atm,
-                    opt_type,
-                    expiry,
-                    entry_ltp,
-                    target_ltp,
-                    sl_ltp,
-                    lot_qty,
-                    setup_tag,
-                    reason,
-                ),
-            )
-          _has_open_trades = True
+          with _open_trade_state_lock:
+            with get_conn() as conn, conn.cursor() as cur:
+              cur.execute(
+                  """INSERT INTO trade_signals
+                     (created_at, symbol, strike, opt_type, expiry, entry_ltp,
+                      target_ltp, sl_ltp, qty, trail_count, setup_tag, reason)
+                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s,%s)""",
+                  (
+                      now,
+                      name,
+                      atm,
+                      opt_type,
+                      expiry,
+                      entry_ltp,
+                      target_ltp,
+                      sl_ltp,
+                      lot_qty,
+                      setup_tag,
+                      reason,
+                  ),
+              )
+            _has_open_trades = True
           _last_entry_candle_ts[name] = closed_ts
           if inst_key:
             _option_key_map[(name, atm, opt_type)] = inst_key
@@ -605,7 +713,7 @@ def scan_for_new_signals():
               lot_qty,
               reason,
           )
-        elif _scan_counter % 30 == 0:
+        elif _scan_counter[name] % 30 == 0:
           logger.info(
               "No entry for %s | Spot:%.1f (5mClose:%.1f, ORB:%.1f-%.1f) |"
               " EMA9/20:%.1f/%.1f | ST:%d | RSI:%.1f | ADX:%.1f | PCR:%.2f",
@@ -624,7 +732,7 @@ def scan_for_new_signals():
       except Exception:
         logger.exception("Error evaluating %s", name)
   finally:
-    _engine_lock.release()
+    symbol_lock.release()
 
 scheduler = BackgroundScheduler()
 scheduler.add_job(
@@ -634,15 +742,18 @@ scheduler.add_job(
     max_instances=1,
     coalesce=True,
 )
-scheduler.add_job(
-    scan_for_new_signals,
-    "interval",
-    seconds=2,
-    max_instances=1,
-    coalesce=True,
-)
+for index_name in INDEX_CONFIG:
+  scheduler.add_job(
+      scan_for_new_signals,
+      "interval",
+      seconds=2,
+      args=[index_name],
+      id=f"scan_{index_name}",
+      max_instances=1,
+      coalesce=True,
+  )
 scheduler.start()
-logger.info("V6 Three-Setup WebSocket Engine started")
+logger.info("V7 Four-Setup WebSocket Engine started")
 
 @app.get("/health")
 def health_check():
@@ -718,6 +829,10 @@ def report_ui(report_date: calendar_date | None = None):
     )
 
   tr_html = ""
+  has_open_trades = any(r["status"] == "OPEN" for r in rows)
+  refresh_meta = (
+      '<meta http-equiv="refresh" content="10">' if has_open_trades else ""
+  )
   for r in rows:
     bg = (
         "#d4edda"
@@ -769,8 +884,8 @@ def report_ui(report_date: calendar_date | None = None):
     )
 
   return f"""
-    <html><head><title>V6 Three-Setup Paper Trade Report</title>
-    <meta http-equiv="refresh" content="5">
+    <html><head><title>V7 Four-Setup Paper Trade Report</title>
+    {refresh_meta}
     <style>
         body {{ font-family: sans-serif; margin: 24px; background: #f0f2f5; }}
         .grid {{ display: flex; gap: 16px; margin-bottom: 20px; }}
@@ -781,7 +896,7 @@ def report_ui(report_date: calendar_date | None = None):
         .date-filter {{ display: flex; align-items: center; gap: 10px; margin-bottom: 20px; }}
         .date-filter button, .date-filter a {{ padding: 8px 12px; }}
     </style></head><body>
-    <h2>⚡ Intraday Paper Trading Report — V6 Three-Setup + 0.5s WS</h2>
+    <h2>⚡ Intraday Paper Trading Report — V7 Four-Setup + 0.5s WS</h2>
     <form class="date-filter" method="get" action="/">
         <label for="report-date">Trading date</label>
         <input id="report-date" name="report_date" type="date"

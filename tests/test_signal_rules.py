@@ -1,6 +1,10 @@
 import unittest
 
-from signal_rules import setup_c_option_type
+from signal_rules import (
+    premium_risk_points,
+    setup_c_option_type,
+    setup_d_option_type,
+)
 
 
 class SetupCPullbackTests(unittest.TestCase):
@@ -61,10 +65,122 @@ class SetupCPullbackTests(unittest.TestCase):
 
     self.assertIsNone(setup_c_option_type(**{**kwargs, "st_dir": -1}))
     self.assertIsNone(setup_c_option_type(**{**kwargs, "c_low": 103.0}))
-    self.assertIsNone(setup_c_option_type(**{**kwargs, "adx": 30.0}))
+    self.assertIsNone(setup_c_option_type(**{**kwargs, "adx": 22.0}))
+    self.assertIsNone(setup_c_option_type(**{**kwargs, "body_ratio": 0.24}))
     self.assertIsNone(setup_c_option_type(**{**kwargs, "spot_live": 105.9}))
     self.assertIsNone(setup_c_option_type(**{**kwargs, "pcr": 1.41}))
     self.assertIsNone(setup_c_option_type(**{**kwargs, "pcr": 0.74}))
+
+  def test_accepts_lower_adx_and_rejection_wick_body_ratio(self):
+    option_type = setup_c_option_type(
+        c_open=100.0,
+        c_high=107.0,
+        c_low=99.0,
+        c_close=103.0,
+        spot_live=103.5,
+        ema9=102.0,
+        ema20=101.0,
+        rsi=60.0,
+        adx=22.1,
+        pcr=1.0,
+        st_dir=1,
+        body_ratio=0.30,
+    )
+
+    self.assertEqual(option_type, "CE")
+
+
+class SetupDBounceTests(unittest.TestCase):
+
+  def test_bullish_ema20_vwap_bounce_requires_trend_alignment(self):
+    kwargs = {
+        "c_open": 100.0,
+        "c_high": 104.0,
+        "c_low": 99.0,
+        "c_close": 103.0,
+        "spot_live": 103.5,
+        "ema20": 101.0,
+        "vwap": 102.0,
+        "adx": 20.1,
+        "st_dir": 1,
+    }
+
+    self.assertEqual(setup_d_option_type(**kwargs), "CE")
+    self.assertIsNone(
+        setup_d_option_type(**{**kwargs, "st_dir": -1})
+    )
+    self.assertIsNone(
+        setup_d_option_type(**{**kwargs, "vwap": 104.0})
+    )
+
+  def test_bearish_ema20_vwap_bounce_returns_put(self):
+    option_type = setup_d_option_type(
+        c_open=103.0,
+        c_high=104.0,
+        c_low=99.0,
+        c_close=100.0,
+        spot_live=99.5,
+        ema20=102.0,
+        vwap=101.0,
+        adx=21.0,
+        st_dir=-1,
+    )
+
+    self.assertEqual(option_type, "PE")
+
+  def test_nan_vwap_does_not_block_bullish_or_bearish_bounces(self):
+    bullish = setup_d_option_type(
+        c_open=100.0,
+        c_high=104.0,
+        c_low=99.0,
+        c_close=103.0,
+        spot_live=103.5,
+        ema20=101.0,
+        vwap=float("nan"),
+        adx=20.1,
+        st_dir=1,
+    )
+    bearish = setup_d_option_type(
+        c_open=103.0,
+        c_high=104.0,
+        c_low=99.0,
+        c_close=100.0,
+        spot_live=99.5,
+        ema20=102.0,
+        vwap=float("nan"),
+        adx=21.0,
+        st_dir=-1,
+    )
+
+    self.assertEqual(bullish, "CE")
+    self.assertEqual(bearish, "PE")
+
+
+class PremiumRiskTests(unittest.TestCase):
+
+  def test_atr_delta_distances_obey_option_premium_bounds(self):
+    sl_points, target_points = premium_risk_points(
+        atr=300.0, delta=0.5, option_ltp=1000.0
+    )
+
+    self.assertEqual(sl_points, 150.0)
+    self.assertEqual(target_points, 225.0)
+
+  def test_expensive_premium_risk_has_no_old_fixed_point_cap(self):
+    sl_points, target_points = premium_risk_points(
+        atr=200.0, delta=0.8, option_ltp=1200.0
+    )
+
+    self.assertEqual(sl_points, 160.0)
+    self.assertEqual(target_points, 240.0)
+
+  def test_atr_risk_is_clamped_to_percentage_bounds(self):
+    sl_points, target_points = premium_risk_points(
+        atr=1000.0, delta=1.0, option_ltp=1000.0
+    )
+
+    self.assertEqual(sl_points, 180.0)
+    self.assertEqual(target_points, 300.0)
 
 
 if __name__ == "__main__":

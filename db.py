@@ -8,7 +8,7 @@ if not DB_URL:
   raise RuntimeError("DB_URL environment variable is required")
 
 _pool = ThreadedConnectionPool(
-    minconn=1, maxconn=5, dsn=DB_URL, cursor_factory=RealDictCursor
+    minconn=1, maxconn=25, dsn=DB_URL, cursor_factory=RealDictCursor
 )
 
 class _PooledConn:
